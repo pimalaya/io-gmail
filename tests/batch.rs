@@ -330,6 +330,52 @@ fn keeps_each_call_error() {
     assert!(err(5).is_retryable());
 }
 
+/// Each part of a batch knows the method of its own call: a GET part
+/// answered 503 is worth sending again, a delete or a modify part answered
+/// 503 is not, since it may have landed.
+#[test]
+fn a_5xx_part_is_worth_sending_again_only_to_a_safe_method() {
+    let starred = ["STARRED".to_string()];
+    let requests = [
+        metadata_get("c1"),
+        GmailBatchRequest::message_delete("c2", "me", "m2").unwrap(),
+        GmailBatchRequest::message_modify("c3", "me", "m3", &starred, &[]).unwrap(),
+    ];
+    let unavailable = error_json(503, "Backend Error", "backendError", "UNAVAILABLE");
+    let body = [
+        batch_part(
+            BOUNDARY,
+            "c1",
+            "HTTP/1.1 503 Service Unavailable",
+            &unavailable,
+        ),
+        batch_part(
+            BOUNDARY,
+            "c2",
+            "HTTP/1.1 503 Service Unavailable",
+            &unavailable,
+        ),
+        batch_part(
+            BOUNDARY,
+            "c3",
+            "HTTP/1.1 503 Service Unavailable",
+            &unavailable,
+        ),
+        close(),
+    ]
+    .concat();
+    let (responses, _) = run_batch(&requests, &body);
+
+    let err = |i: usize| -> &GmailBatchResponseError { responses[i].result.as_ref().unwrap_err() };
+
+    assert_eq!(err(0).api().unwrap().method, "GET");
+    assert!(err(0).is_retryable());
+    assert_eq!(err(1).api().unwrap().method, "DELETE");
+    assert!(!err(1).is_retryable());
+    assert_eq!(err(2).api().unwrap().method, "POST");
+    assert!(!err(2).is_retryable());
+}
+
 #[test]
 fn reads_bare_lf_answers() {
     let requests = [metadata_get("d1"), metadata_get("d2")];
@@ -747,4 +793,20 @@ fn refuses_invalid_write_calls() {
 
     let modify = GmailBatchRequest::message_modify("w2", "me", "w2", &[], &[]);
     assert!(matches!(modify, Err(GmailSendError::InvalidRequest(_))));
+}
+
+/// The `Debug` of a batch call shows the length of its body, never the
+/// body, which may carry a whole message.
+#[test]
+fn a_batch_call_keeps_its_body_out_of_its_debug_output() {
+    let call = GmailBatchRequest {
+        id: "c1".into(),
+        method: "POST".into(),
+        path: "/gmail/v1/users/me/messages/send".into(),
+        body: Some(br#"{"raw":"PRIVATE-CONTENT"}"#.to_vec()),
+    };
+    let debug = format!("{call:?}");
+
+    assert!(!debug.contains("PRIVATE"), "{debug}");
+    assert!(debug.contains("25 bytes"), "{debug}");
 }

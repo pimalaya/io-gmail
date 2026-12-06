@@ -3,11 +3,12 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages>
 
+use core::fmt;
+
 use alloc::{string::String, vec::Vec};
 
 use base64_codec::codec::{Base64Alphabet, Base64Codec};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 #[cfg(feature = "client")]
 pub mod attachments;
@@ -73,9 +74,16 @@ pub struct GmailMessage {
 }
 
 /// The error returned by [`decode_raw`] when the input is not base64url.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Error)]
-#[error("Gmail raw string is not base64url")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GmailRawDecodeError;
+
+impl fmt::Display for GmailRawDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Gmail raw string is not base64url")
+    }
+}
+
+impl core::error::Error for GmailRawDecodeError {}
 
 /// Decodes a base64url-encoded (URL-safe, no padding) raw string back
 /// into RFC 5322 message bytes.

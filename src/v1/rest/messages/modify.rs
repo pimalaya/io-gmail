@@ -32,8 +32,7 @@ pub async fn gmail_message_modify<V: Yields<HttpSend>>(
     remove_label_ids: &[String],
 ) -> Result<GmailMessage, GmailSendError> {
     debug!("prepare gmail message modification");
-    trace!("add_label_ids: {add_label_ids:?}");
-    trace!("remove_label_ids: {remove_label_ids:?}");
+    trace!("id: {id:?}");
 
     let url = gmail_message_modify_url(user_id, id)?;
     let body = GmailMessageModifyRequest::new(add_label_ids, remove_label_ids)?;

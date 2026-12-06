@@ -52,3 +52,24 @@ A 301, 302, 303, 307 or 308 carrying a location (`HttpRedirect::from_response`) 
 - GIVEN a server answering 302 to `https://alice:hunter2@other.example.com/gmail/?token=s3cr3t`
 - WHEN `gmail_send` reads it
 - THEN it fails with `UnexpectedRedirect` holding that URL, its message ends with `https://[REDACTED]@other.example.com/gmail/?token=[REDACTED]`, and neither its message nor its `Debug` holds `hunter2` or `s3cr3t`
+
+### Requirement: An error message says its own level once
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (the reason of `GmailSendError::InvalidRequest`) MAY print it. A transparent variant (`GmailSendError::Api`, `GmailBatchResponseError::Api`, `GmailHistoryPollError::Send`, every variant of `GmailClientError`) SHALL show its inner error's message and hand on its inner error's source.
+
+#### Scenario: A connection that could not open
+- GIVEN `GmailSendError::Send` holding io-http's `HttpSendError::Connect`
+- WHEN its chain is walked through `source()`
+- THEN it reads "Gmail HTTP request failed", then io-http's "HTTP send failed: cannot connect", then the network error, no message repeating another
+
+### Requirement: Only a safe method is worth sending again on a 5xx
+`GmailApiError` SHALL carry the method of the refused request in `method`, which the exchange fills in, and the batch for each call from that call's own method, and `GmailApiError::parse` leaves empty. `GmailApiError::is_retryable`, and `GmailSendError::is_retryable` and `GmailBatchResponseError::is_retryable` over it, SHALL be true for a rate limit (`is_rate_limited`) whatever the method, Google having taken none of it, and for a 500, 502, 503 or 504 only when the method is safe (GET, HEAD, OPTIONS, TRACE): a write answered by a 5xx may have landed, and sent again could apply twice or read as a 404. An empty method SHALL read as a write. A batch call left unanswered stays worth sending again (`GmailBatchResponseError::Missing`).
+
+#### Scenario: A deletion answered 503
+- GIVEN `gmail_label_delete` answered 503
+- WHEN the caller asks `is_retryable`
+- THEN it is false, while a `labels.list` answered 503 and a deletion answered 429 are worth sending again
+
+#### Scenario: A batch answered 503 call by call
+- GIVEN a batch of a `messages.get`, a `message_delete` and a `message_modify`, each answered 503
+- WHEN the caller asks each answer `is_retryable`
+- THEN only the `messages.get` is worth sending again

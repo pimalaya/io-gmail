@@ -19,8 +19,11 @@ use io_gmail::v1::{
         },
         messages::{
             GmailMessage,
+            batch_delete::gmail_message_batch_delete,
+            batch_modify::gmail_message_batch_modify,
             import::{GmailMessageImportParams, gmail_message_import},
             insert::gmail_message_insert,
+            modify::gmail_message_modify,
             send::gmail_message_send,
         },
         settings::{
@@ -32,6 +35,7 @@ use io_gmail::v1::{
             },
             update_vacation::gmail_vacation_update,
         },
+        threads::modify::gmail_thread_modify,
     },
 };
 use log::{LevelFilter, Log, Metadata, Record};
@@ -96,8 +100,9 @@ fn send_as() -> GmailSendAs {
 }
 
 /// No coroutine logs the body it sends: a message, a draft, a batch call, a
-/// label, a filter, a send-as alias and the vacation responder each carry
-/// private content, and each of the fourteen requests built with
+/// label, a filter, a send-as alias, the vacation responder and the label
+/// and message ids of a modify, a batch modify or a batch delete each carry
+/// private content, and each of the eighteen requests built with
 /// `gmail_request_json` still logs its body's length.
 #[test]
 fn no_request_body_is_logged() {
@@ -162,10 +167,26 @@ fn no_request_body_is_logged() {
     };
     let _ = run(gmail_vacation_update(IO, &auth, "me", vacation), &response);
 
+    let labels = [String::from(PRIVATE)];
+    let ids = [String::from(PRIVATE)];
+    let _ = run(
+        gmail_message_modify(IO, &auth, "me", "m1", &labels, &[]),
+        &response,
+    );
+    let _ = run(
+        gmail_thread_modify(IO, &auth, "me", "t1", &[], &labels),
+        &response,
+    );
+    let _ = run(
+        gmail_message_batch_modify(IO, &auth, "me", &ids, &labels, &[]),
+        &response,
+    );
+    let _ = run(gmail_message_batch_delete(IO, &auth, "me", &ids), &response);
+
     let lines = LINES.lock().unwrap();
     let leaked: Vec<&String> = lines.iter().filter(|l| l.contains(PRIVATE)).collect();
     assert!(leaked.is_empty(), "{leaked:#?}");
 
     let lengths = lines.iter().filter(|l| l.starts_with("body: ")).count();
-    assert_eq!(lengths, 14, "{lines:#?}");
+    assert_eq!(lengths, 18, "{lines:#?}");
 }

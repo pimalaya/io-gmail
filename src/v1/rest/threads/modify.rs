@@ -37,8 +37,7 @@ pub async fn gmail_thread_modify<V: Yields<HttpSend>>(
     remove_label_ids: &[String],
 ) -> Result<GmailThread, GmailSendError> {
     debug!("prepare gmail thread modification");
-    trace!("add_label_ids: {add_label_ids:?}");
-    trace!("remove_label_ids: {remove_label_ids:?}");
+    trace!("id: {id:?}");
 
     if add_label_ids.is_empty() && remove_label_ids.is_empty() {
         return Err(GmailSendError::InvalidRequest(String::from(

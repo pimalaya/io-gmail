@@ -51,9 +51,22 @@ Every coroutine SHALL be a plain `async fn` on io-free, named `gmail_` then its 
 - THEN the host receives one `GET /gmail/v1/users/me/profile` and the coroutine completes with the profile it answered, no network request asked
 
 ### Requirement: A request body is never logged
-No coroutine SHALL log the body of a request it sends, whatever the level: not a message (`gmail_message_send`, `gmail_message_insert`, `gmail_message_import`), not a draft (`gmail_draft_create`, `gmail_draft_update`, `gmail_draft_send`), not a batch call (`gmail_batch`), not a label, a filter, a send-as alias, a delegate, a forwarding address, a watch request or a settings update. A coroutine SHALL trace what identifies its request instead, if anything (the draft id, the label id, the send-as address, the delegate address, the forwarding address, the watch topic, the id, method and body length of each batch call), and `gmail_request_with` SHALL trace the length of the body it carries. A response body MAY be traced (`out: ...`).
+No coroutine SHALL log the body of a request it sends, whatever the level: not a message (`gmail_message_send`, `gmail_message_insert`, `gmail_message_import`), not a draft (`gmail_draft_create`, `gmail_draft_update`, `gmail_draft_send`), not a batch call (`gmail_batch`), not a label, a filter, a send-as alias, a delegate, a forwarding address, a watch request or a settings update. A coroutine SHALL trace what identifies its request instead, if anything (the draft id, the label id, the message or thread id of a modify, the number of ids of a batch modify or a batch delete, the send-as address, the delegate address, the forwarding address, the watch topic, the id, method and body length of each batch call), never the label ids a modify adds or removes nor the ids a batch modify or a batch delete carries in its body, and `gmail_request_with` SHALL trace the length of the body it carries. The `Debug` of `GmailBatchRequest` SHALL show the length of its body, never the body. A response body MAY be traced (`out: ...`).
 
 #### Scenario: A message sent at trace level
 - GIVEN a logger enabled at trace level
 - WHEN `gmail_message_send` sends a message whose raw content holds private text
 - THEN no line logged holds that text, and the request logs its body's length
+
+#### Scenario: A modify at trace level
+- GIVEN a logger enabled at trace level
+- WHEN `gmail_message_modify` adds a label whose id holds private text, and `gmail_message_batch_delete` deletes a message whose id does
+- THEN no line logged holds that text: the modify traces the message id of its URL, the batch delete the number of its ids
+
+### Requirement: An SMTP relay password never shows in a Debug
+The `Debug` of `GmailSmtpMsa` SHALL show its `password` as `[REDACTED]` when it holds one, and every other field as it is.
+
+#### Scenario: A send-as alias relayed through SMTP
+- GIVEN a `GmailSmtpMsa` whose password is `hunter2`
+- WHEN it is formatted with `{:?}`
+- THEN the output holds `[REDACTED]` and not `hunter2`

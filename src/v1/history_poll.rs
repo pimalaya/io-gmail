@@ -18,7 +18,7 @@
 //! [`GmailClient`]: crate::v1::client::GmailClient
 //! [`GmailClientAsync`]: crate::v1::client::GmailClientAsync
 
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use alloc::{string::String, vec::Vec};
 
@@ -26,7 +26,6 @@ use io_free::{io::Io, vocab::Yields};
 use io_http::coroutine::HttpSend;
 use log::{debug, trace};
 use secrecy::SecretString;
-use thiserror::Error;
 
 use crate::v1::{
     rest::{
@@ -47,22 +46,49 @@ pub const GMAIL_HISTORY_POLL_MAX_PAGES: usize = 1000;
 pub const GMAIL_HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Errors that can occur during a round.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum GmailHistoryPollError {
     /// One of the underlying Gmail exchanges failed.
-    #[error(transparent)]
-    Send(#[from] GmailSendError),
+    Send(GmailSendError),
     /// Neither the profile nor the caller gave a history id to start
     /// from.
-    #[error("Gmail history poll has no history id to start from")]
     MissingHistoryId,
     /// The listing of one round went past
     /// [`GMAIL_HISTORY_POLL_MAX_PAGES`].
-    #[error("Gmail history listing exceeds {} pages", GMAIL_HISTORY_POLL_MAX_PAGES)]
     TooManyPages,
     /// The listing answered with the page token it was asked for.
-    #[error("Gmail history listing repeats its page token")]
     RepeatedPageToken,
+}
+
+impl fmt::Display for GmailHistoryPollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::MissingHistoryId => {
+                write!(f, "Gmail history poll has no history id to start from")
+            }
+            Self::TooManyPages => {
+                let max = GMAIL_HISTORY_POLL_MAX_PAGES;
+                write!(f, "Gmail history listing exceeds {max} pages")
+            }
+            Self::RepeatedPageToken => write!(f, "Gmail history listing repeats its page token"),
+        }
+    }
+}
+
+impl core::error::Error for GmailHistoryPollError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => err.source(),
+            Self::MissingHistoryId | Self::TooManyPages | Self::RepeatedPageToken => None,
+        }
+    }
+}
+
+impl From<GmailSendError> for GmailHistoryPollError {
+    fn from(err: GmailSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// One round's worth of mailbox changes, Gmail-native.

@@ -30,7 +30,7 @@ pub async fn gmail_message_batch_delete<V: Yields<HttpSend>>(
     ids: &[String],
 ) -> Result<GmailNoResponse, GmailSendError> {
     debug!("prepare gmail messages batch deletion");
-    trace!("ids: {ids:?}");
+    trace!("ids: {} messages", ids.len());
 
     let url = gmail_api_url(&["users", user_id, "messages", "batchDelete"])?;
     let body = GmailMessageBatchDeleteRequest { ids };

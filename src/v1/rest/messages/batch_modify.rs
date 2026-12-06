@@ -35,9 +35,7 @@ pub async fn gmail_message_batch_modify<V: Yields<HttpSend>>(
     remove_label_ids: &[String],
 ) -> Result<GmailNoResponse, GmailSendError> {
     debug!("prepare gmail messages batch modification");
-    trace!("ids: {ids:?}");
-    trace!("add_label_ids: {add_label_ids:?}");
-    trace!("remove_label_ids: {remove_label_ids:?}");
+    trace!("ids: {} messages", ids.len());
 
     let url = gmail_api_url(&["users", user_id, "messages", "batchModify"])?;
     let body = GmailMessageBatchModifyRequest {

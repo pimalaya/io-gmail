@@ -5,7 +5,7 @@ Gmail REST API client library for Rust
 This library is composed of 2 feature-gated layers:
 
 - Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Gmail REST logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
-- **Client** (`std` feature, enabled by default): the `GmailClient` and `GmailClientAsync` trait pair, every method a default over one `run`, and `GmailClientStd`, a blocking client keeping one connection per origin
+- **Client**: the `GmailClient` and `GmailClientAsync` trait pair, every method a default over one `run` (`client` feature, no std), and `GmailClientStd`, a blocking client keeping one connection per origin (`std` feature, enabled by default)
 
 ## Table of contents
 

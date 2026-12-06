@@ -3,6 +3,8 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs>
 
+use core::fmt;
+
 use alloc::string::String;
 
 use serde::{Deserialize, Serialize};
@@ -59,7 +61,9 @@ pub struct GmailSendAs {
 }
 
 /// SMTP relay configuration used to send mail for a send-as alias.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
+///
+/// Its [`Debug`](fmt::Debug) shows the password as `[REDACTED]`.
+#[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct GmailSmtpMsa {
@@ -80,6 +84,20 @@ pub struct GmailSmtpMsa {
     pub security_mode: Option<GmailSecurityMode>,
 }
 
+impl fmt::Debug for GmailSmtpMsa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let password = self.password.as_ref().map(|_| "[REDACTED]");
+
+        f.debug_struct("GmailSmtpMsa")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &password)
+            .field("security_mode", &self.security_mode)
+            .finish()
+    }
+}
+
 /// Transport security mode of an SMTP relay service.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -96,4 +114,29 @@ pub enum GmailSecurityMode {
     /// A value this crate does not know: read, never written back.
     #[serde(other, skip_serializing)]
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::String};
+
+    use crate::v1::rest::settings::send_as::GmailSmtpMsa;
+
+    /// The `Debug` of an SMTP relay never shows its password, and says
+    /// whether it holds one.
+    #[test]
+    fn smtp_msa_keeps_its_password_out_of_its_debug_output() {
+        let msa = GmailSmtpMsa {
+            host: String::from("smtp.example.com"),
+            port: 587,
+            username: Some(String::from("alice")),
+            password: Some(String::from("hunter2")),
+            security_mode: None,
+        };
+        let debug = format!("{msa:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("smtp.example.com"), "{debug}");
+    }
 }

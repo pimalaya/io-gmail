@@ -22,7 +22,7 @@ How a host runs the coroutines: the `GmailClient` and `GmailClientAsync` trait p
 - THEN the error converted to `GmailClientError` gives `None` from `http_send_error`
 
 ### Requirement: The std client keeps one connection per origin
-`GmailClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost` (the API and the batch endpoint each keep their own), a read waiting `read_timeout`, 60 s by default (`GMAIL_READ_TIMEOUT`), the family's deadline, which bounds the connect, the TLS handshake and each write too. `GmailClientStd::new(http_auth, opts)` SHALL take the header value as a `SecretString` and `GmailClientStdOptions`, and SHALL send nothing. The crate SHALL pick no TLS provider.
+`GmailClientStd` SHALL answer the requests of `Http` with io-http's `HttpClientStd`, its `HttpLayer` keeping one connection per origin over pimalaya-stream's `NetHost` (the API and the batch endpoint each keep their own), a read waiting `read_timeout`, 60 s by default (io-http's `HTTP_READ_TIMEOUT`), the family's deadline, which bounds the connect, the TLS handshake and each write too. `GmailClientStd::new(http_auth, opts)` SHALL take the header value as a `SecretString` and `GmailClientStdOptions`, and SHALL send nothing. The crate SHALL pick no TLS provider.
 
 ### Requirement: A host never follows a redirect
 A host answering the requests of `Http` SHALL hand a 3xx response back unchanged and SHALL NOT follow it itself: every request carries the `Authorization` of `http_auth`, which following would send to an origin the coroutine never chose. A coroutine for which a redirect belongs to the protocol asks io-http's `HttpRedirectDecide` first, which the host answers to decide; no Gmail coroutine does. The docs of `GmailClient` and `GmailClientAsync` SHALL say so, with the profile the host stamps (`HttpYield::set_profile`) and the read deadline `run` owes the coroutines, which read with none of their own.
@@ -32,3 +32,11 @@ A host answering the requests of `Http` SHALL hand a 3xx response back unchanged
 
 ### Requirement: The passthrough sends a request as it is
 `GmailClient::raw` and `GmailClientAsync::raw` SHALL send a request the caller built (with `gmail_request` and `http_auth`) through `gmail_send` and parse the 2xx body into the type asked.
+
+### Requirement: A write is never sent again
+io-http's layer, which `GmailClientStd` runs, SHALL send a request lost with a reused connection, before any byte of its response, once more only when its method is safe (GET for this crate). A write (POST, PUT, PATCH, DELETE), every `gmail_batch` included, lost that way SHALL fail with the network error that lost it, written once, which `GmailClientError::http_send_error` finds: its first attempt may have landed, so the caller reads the resource again before sending it again, a landed `messages.send` sending the mail twice, a landed delete reading as a 404. The docs of `GmailClient`, `GmailClientAsync` and `GmailClientStd` SHALL say so.
+
+#### Scenario: A send lost on a reused connection
+- GIVEN a host whose reused connection is lost before any byte of the response to `gmail_message_send`
+- WHEN the method completes
+- THEN it fails with that network error, the request written once, and `GmailClientError::http_send_error` finds it

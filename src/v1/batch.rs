@@ -66,7 +66,7 @@
 //! }
 //! ```
 
-use core::{iter, time::Duration};
+use core::{fmt, iter, time::Duration};
 
 use alloc::{
     format,
@@ -79,7 +79,6 @@ use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog, rfc9110::request
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
-use thiserror::Error;
 use url::{Position, Url};
 
 use crate::v1::{
@@ -113,7 +112,9 @@ const RESPONSE_ID_PREFIX: &str = "response-";
 const MAX_PARTS_PER_REQUEST: usize = 2;
 
 /// One inner call of a batch: a request on the Gmail API.
-#[derive(Debug, Clone, Eq, PartialEq)]
+///
+/// Its [`Debug`](fmt::Debug) shows the length of its body, never the body.
+#[derive(Clone, Eq, PartialEq)]
 pub struct GmailBatchRequest {
     /// The id correlating the call with its answer, unique within the
     /// batch; sent as the part's `Content-ID`.
@@ -126,6 +127,22 @@ pub struct GmailBatchRequest {
     pub path: String,
     /// The JSON body of the call, refused on a `GET`.
     pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for GmailBatchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let body = self
+            .body
+            .as_ref()
+            .map(|body| format!("{} bytes", body.len()));
+
+        f.debug_struct("GmailBatchRequest")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("body", &body)
+            .finish()
+    }
 }
 
 impl Default for GmailBatchRequest {
@@ -249,18 +266,35 @@ pub struct GmailBatchResponse<T> {
 }
 
 /// Error of one inner call of a batch.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum GmailBatchResponseError {
     /// Gmail answered the call with a non-2xx status.
-    #[error("{0}")]
     Api(GmailApiError),
     /// The 2xx body could not be parsed as JSON.
-    #[error("Gmail batch response parsing failed: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The batch answer holds no part for the call, or one without a
     /// readable HTTP status line.
-    #[error("Gmail batch answer holds no response for this call")]
     Missing,
+}
+
+impl fmt::Display for GmailBatchResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(err) => fmt::Display::fmt(err, f),
+            Self::ParseResponse(_) => write!(f, "Gmail batch response parsing failed"),
+            Self::Missing => write!(f, "Gmail batch answer holds no response for this call"),
+        }
+    }
+}
+
+impl core::error::Error for GmailBatchResponseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Api(err) => err.source(),
+            Self::ParseResponse(err) => Some(err),
+            Self::Missing => None,
+        }
+    }
 }
 
 impl GmailBatchResponseError {
@@ -291,8 +325,9 @@ impl GmailBatchResponseError {
     }
 
     /// Whether the call is worth sending again on its own: rate
-    /// limited, a transient 5xx ([`GmailApiError::is_retryable`]), or
-    /// left unanswered by the batch.
+    /// limited whatever its method, a transient 5xx to a safe method
+    /// ([`GmailApiError::is_retryable`], which knows the method of its
+    /// call), or left unanswered by the batch.
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Missing) || self.api().is_some_and(GmailApiError::is_retryable)
     }
@@ -363,8 +398,7 @@ where
         ));
     };
 
-    let ids: Vec<&str> = requests.iter().map(|request| request.id.as_str()).collect();
-    let responses = parse_responses(&ids, &response.body, boundary);
+    let responses = parse_responses(requests, &response.body, boundary);
 
     debug!("batch sent");
     trace!(
@@ -532,8 +566,9 @@ fn multipart_boundary(content_type: &str) -> Option<&str> {
         .filter(|boundary| !boundary.is_empty())
 }
 
-/// Matches the answered parts back to the requests by `Content-ID`,
-/// answering in the order of `ids`.
+/// Matches the answered parts back to `requests` by `Content-ID`,
+/// answering in their order, an error answer carrying the method of its
+/// call.
 ///
 /// Reading stops once every id has its answer, or after
 /// [`MAX_PARTS_PER_REQUEST`] parts per id. A 2xx answer whose body is
@@ -541,10 +576,11 @@ fn multipart_boundary(content_type: &str) -> Option<&str> {
 ///
 /// [`gmail_send`]: crate::v1::send::gmail_send
 fn parse_responses<T: DeserializeOwned>(
-    ids: &[&str],
+    requests: &[GmailBatchRequest],
     body: &[u8],
     boundary: &str,
 ) -> Vec<GmailBatchResponse<T>> {
+    let ids: Vec<&str> = requests.iter().map(|request| request.id.as_str()).collect();
     let mut answers: Vec<Option<InnerResponse>> = ids.iter().map(|_| None).collect();
     let mut unanswered = ids.len();
 
@@ -590,12 +626,13 @@ fn parse_responses<T: DeserializeOwned>(
         }
     }
 
-    ids.iter()
+    requests
+        .iter()
         .zip(answers)
-        .map(|(id, answer)| {
+        .map(|(request, answer)| {
             let Some(answer) = answer else {
                 return GmailBatchResponse {
-                    id: id.to_string(),
+                    id: request.id.clone(),
                     status: None,
                     result: Err(GmailBatchResponseError::Missing),
                 };
@@ -618,11 +655,12 @@ fn parse_responses<T: DeserializeOwned>(
             } else {
                 let mut err = GmailApiError::parse(status, body);
                 err.retry_after = retry_after.or(err.retry_after);
+                err.method = request.method.clone();
                 Err(GmailBatchResponseError::Api(err))
             };
 
             GmailBatchResponse {
-                id: id.to_string(),
+                id: request.id.clone(),
                 status: Some(status),
                 result,
             }

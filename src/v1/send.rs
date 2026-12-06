@@ -34,6 +34,7 @@
 use core::{fmt, time::Duration};
 
 use alloc::{
+    boxed::Box,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -52,7 +53,6 @@ use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use thiserror::Error;
 use url::Url;
 
 use crate::v1::query::GmailQueryError;
@@ -90,34 +90,67 @@ impl<'de> Deserialize<'de> for GmailNoResponse {
 }
 
 /// Errors that can occur during a Gmail exchange.
-#[derive(Error)]
 pub enum GmailSendError {
     /// The HTTP exchange failed: the connection could not open
     /// ([`HttpSendError::Connect`]), was lost
     /// ([`HttpSendError::Net`]), or the response could not be read; or
     /// the request was refused before any byte of it was sent
     /// ([`HttpSendError::is_refused`]).
-    #[error("Gmail HTTP request failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The request body could not be serialized to JSON.
-    #[error("Gmail request serialization failed: {0}")]
-    SerializeRequest(#[source] serde_json::Error),
+    SerializeRequest(serde_json::Error),
     /// The 2xx response body could not be parsed as JSON.
-    #[error("Gmail response parsing failed: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The request URL could not be built.
-    #[error("Gmail URL parsing failed: {0}")]
-    ParseUrl(#[from] url::ParseError),
+    ParseUrl(url::ParseError),
     /// The request was rejected before being sent.
-    #[error("Invalid Gmail request: {0}")]
     InvalidRequest(String),
     /// Gmail returned a non-2xx status with its error envelope.
-    #[error("{0}")]
-    Api(GmailApiError),
+    Api(Box<GmailApiError>),
     /// The server answered with a redirect, to this URL, which is never
     /// followed.
-    #[error("Gmail server returned an unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
+}
+
+impl fmt::Display for GmailSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => write!(f, "Gmail HTTP request failed"),
+            Self::SerializeRequest(_) => write!(f, "Gmail request serialization failed"),
+            Self::ParseResponse(_) => write!(f, "Gmail response parsing failed"),
+            Self::ParseUrl(_) => write!(f, "Gmail URL parsing failed"),
+            Self::InvalidRequest(reason) => write!(f, "Invalid Gmail request: {reason}"),
+            Self::Api(err) => fmt::Display::fmt(err, f),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "Gmail server returned an unexpected redirect to {url}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for GmailSendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeRequest(err) | Self::ParseResponse(err) => Some(err),
+            Self::ParseUrl(err) => Some(err),
+            Self::Api(err) => err.source(),
+            Self::InvalidRequest(_) | Self::UnexpectedRedirect(_) => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for GmailSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<url::ParseError> for GmailSendError {
+    fn from(err: url::ParseError) -> Self {
+        Self::ParseUrl(err)
+    }
 }
 
 impl fmt::Debug for GmailSendError {
@@ -141,7 +174,7 @@ impl GmailSendError {
     /// Returns the API error when Gmail answered with a non-2xx status.
     pub fn api(&self) -> Option<&GmailApiError> {
         match self {
-            Self::Api(err) => Some(err),
+            Self::Api(err) => Some(err.as_ref()),
             _ => None,
         }
     }
@@ -197,8 +230,7 @@ impl From<GmailQueryError> for GmailSendError {
 /// `{"error":{"code":403,"message":"...","errors":[{"reason":"rateLimitExceeded",...}],"status":"PERMISSION_DENIED","details":[{"reason":"RATE_LIMIT_EXCEEDED",...}]}}`;
 /// the reasons and statuses are kept so callers match on codes rather
 /// than on the message text.
-#[derive(Debug, Clone, Default, Eq, PartialEq, Error)]
-#[error("Gmail API returned HTTP {status}: {message}")]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct GmailApiError {
     /// The effective status code: `error.code` when present, the HTTP
     /// status otherwise.
@@ -220,14 +252,29 @@ pub struct GmailApiError {
     /// `Retry-After` header in its seconds form, else the delay of
     /// `error.details[]` (`google.rpc.RetryInfo`).
     pub retry_after: Option<Duration>,
+    /// The method of the refused request, as sent: [`gmail_send`] and
+    /// the batch fill it in, [`Self::parse`] leaves it empty.
+    pub method: String,
 }
+
+impl fmt::Display for GmailApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status, message, ..
+        } = self;
+
+        write!(f, "Gmail API returned HTTP {status}: {message}")
+    }
+}
+
+impl core::error::Error for GmailApiError {}
 
 impl GmailApiError {
     /// Reads Gmail's error envelope out of a non-2xx body, falling back
     /// to a summary of the raw body as message.
     ///
-    /// The body does not tell the `Retry-After` header: the exchange
-    /// fills it in.
+    /// The body tells neither the `Retry-After` header nor the method of
+    /// the request: the exchange fills them in.
     pub fn parse(http_status: u16, body: &[u8]) -> Self {
         let (status, message) = parse_api_error(http_status, body);
         let mut err = Self {
@@ -284,9 +331,19 @@ impl GmailApiError {
     }
 
     /// Whether the request is worth sending again later: rate limited
-    /// ([`Self::is_rate_limited`]) or a transient 5xx.
+    /// ([`Self::is_rate_limited`]), whatever its method, since Google
+    /// took none of it; or a transient 5xx (500, 502, 503, 504) to a safe
+    /// method (GET, HEAD, OPTIONS, TRACE).
+    ///
+    /// A write answered by a 5xx may have landed, so it is not worth
+    /// sending again as it is: read the resource again first. An error
+    /// whose [`Self::method`] is empty, built by [`Self::parse`], reads
+    /// as a write.
     pub fn is_retryable(&self) -> bool {
-        self.is_rate_limited() || matches!(self.status, 500 | 502 | 503 | 504)
+        let transient = matches!(self.status, 500 | 502 | 503 | 504);
+        let safe = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+
+        self.is_rate_limited() || (transient && safe)
     }
 
     /// Whether the target of the request does not exist (404).
@@ -390,6 +447,7 @@ pub(crate) async fn gmail_exchange<V: Yields<HttpSend>>(
     request: HttpRequest,
 ) -> Result<HttpResponse, GmailSendError> {
     let url = request.url.clone();
+    let method = request.method.clone();
 
     debug!("send gmail request");
     trace!("url: {}", HttpUrlLog(url.as_str()));
@@ -405,8 +463,9 @@ pub(crate) async fn gmail_exchange<V: Yields<HttpSend>>(
         let delay = response.header("retry-after").and_then(parse_delay);
 
         err.retry_after = delay.or(err.retry_after);
+        err.method = method;
 
-        return Err(GmailSendError::Api(err));
+        return Err(GmailSendError::Api(Box::new(err)));
     }
 
     Ok(response)
