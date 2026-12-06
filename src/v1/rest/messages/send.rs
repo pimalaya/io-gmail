@@ -22,7 +22,6 @@ pub async fn gmail_message_send<V: Yields<HttpSend>>(
     message: &GmailMessage,
 ) -> Result<GmailMessageId, GmailSendError> {
     debug!("prepare gmail message send");
-    trace!("message: {message:?}");
 
     let url = gmail_api_url(&["users", user_id, "messages", "send"])?;
     let request = gmail_request_json(http_auth, "POST", url, message)?;

@@ -22,7 +22,7 @@ pub async fn gmail_draft_send<V: Yields<HttpSend>>(
     draft: &GmailDraft,
 ) -> Result<GmailMessageId, GmailSendError> {
     debug!("prepare gmail draft send");
-    trace!("draft: {draft:?}");
+    trace!("id: {:?}", draft.id);
 
     let url = gmail_api_url(&["users", user_id, "drafts", "send"])?;
     let request = gmail_request_json(http_auth, "POST", url, draft)?;

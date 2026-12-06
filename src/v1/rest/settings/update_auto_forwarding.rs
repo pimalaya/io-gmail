@@ -25,7 +25,6 @@ pub async fn gmail_auto_forwarding_update<V: Yields<HttpSend>>(
     settings: GmailAutoForwarding,
 ) -> Result<GmailAutoForwarding, GmailSendError> {
     debug!("prepare gmail auto-forwarding settings update");
-    trace!("settings: {settings:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "autoForwarding"])?;
     let request = gmail_request_json(http_auth, "PUT", url, &settings)?;

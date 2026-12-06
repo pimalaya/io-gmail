@@ -59,7 +59,7 @@ pub async fn gmail_watch<V: Yields<HttpSend>>(
     request: &GmailWatchRequest,
 ) -> Result<GmailWatchResponse, GmailSendError> {
     debug!("prepare gmail watch");
-    trace!("request: {request:?}");
+    trace!("topic_name: {:?}", request.topic_name);
 
     let url = gmail_api_url(&["users", user_id, "watch"])?;
     let request = gmail_request_json(http_auth, "POST", url, request)?;

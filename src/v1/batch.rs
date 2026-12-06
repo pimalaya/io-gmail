@@ -343,7 +343,16 @@ where
 {
     debug!("prepare gmail batch");
     trace!("url: {}", HttpUrlLog(url.as_str()));
-    trace!("requests: {requests:?}");
+    trace!(
+        "requests: {:?}",
+        requests
+            .iter()
+            .map(|request| {
+                let len = request.body.as_ref().map_or(0, Vec::len);
+                (&request.id, &request.method, len)
+            })
+            .collect::<Vec<_>>()
+    );
 
     let request = gmail_batch_request(http_auth, url, requests)?;
     let response = gmail_exchange(io, request).await?;

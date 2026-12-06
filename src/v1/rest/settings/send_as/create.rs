@@ -23,7 +23,7 @@ pub async fn gmail_send_as_create<V: Yields<HttpSend>>(
     send_as: &GmailSendAs,
 ) -> Result<GmailSendAs, GmailSendError> {
     debug!("prepare gmail send-as alias creation");
-    trace!("send_as: {send_as:?}");
+    trace!("send_as_email: {:?}", send_as.send_as_email);
 
     let url = gmail_api_url(&["users", user_id, "settings", "sendAs"])?;
     let request = gmail_request_json(http_auth, "POST", url, send_as)?;

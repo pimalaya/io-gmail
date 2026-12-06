@@ -124,7 +124,10 @@
 //!
 //! Coroutines pair a `debug!` lifecycle line with one `trace!` per input
 //! variable when they start, and a `debug!` plus `trace!("out: ...")`
-//! when they complete; the crate never logs above `debug!`. A URL is
+//! when they complete; the crate never logs above `debug!`. A request
+//! body is never logged, a message, a draft and a batch call included: a
+//! coroutine traces what identifies the request (an id, an address), and
+//! the request builder the body's length. A URL is
 //! logged through io-http's `HttpUrlLog`: its userinfo marked
 //! `[REDACTED]@`, its query values redacted behind their keys.
 //!

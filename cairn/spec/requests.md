@@ -49,3 +49,11 @@ Every coroutine SHALL be a plain `async fn` on io-free, named `gmail_` then its 
 - GIVEN a host answering `HttpSend` with its own stack
 - WHEN `gmail_profile_get` runs
 - THEN the host receives one `GET /gmail/v1/users/me/profile` and the coroutine completes with the profile it answered, no network request asked
+
+### Requirement: A request body is never logged
+No coroutine SHALL log the body of a request it sends, whatever the level: not a message (`gmail_message_send`, `gmail_message_insert`, `gmail_message_import`), not a draft (`gmail_draft_create`, `gmail_draft_update`, `gmail_draft_send`), not a batch call (`gmail_batch`), not a label, a filter, a send-as alias, a delegate, a forwarding address, a watch request or a settings update. A coroutine SHALL trace what identifies its request instead, if anything (the draft id, the label id, the send-as address, the delegate address, the forwarding address, the watch topic, the id, method and body length of each batch call), and `gmail_request_with` SHALL trace the length of the body it carries. A response body MAY be traced (`out: ...`).
+
+#### Scenario: A message sent at trace level
+- GIVEN a logger enabled at trace level
+- WHEN `gmail_message_send` sends a message whose raw content holds private text
+- THEN no line logged holds that text, and the request logs its body's length

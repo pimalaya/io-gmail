@@ -24,7 +24,6 @@ pub async fn gmail_imap_update<V: Yields<HttpSend>>(
     settings: GmailImapSettings,
 ) -> Result<GmailImapSettings, GmailSendError> {
     debug!("prepare gmail imap settings update");
-    trace!("settings: {settings:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "imap"])?;
     let request = gmail_request_json(http_auth, "PUT", url, &settings)?;

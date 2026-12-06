@@ -23,7 +23,7 @@ pub async fn gmail_draft_update<V: Yields<HttpSend>>(
     draft: &GmailDraft,
 ) -> Result<GmailDraft, GmailSendError> {
     debug!("prepare gmail draft update");
-    trace!("draft: {draft:?}");
+    trace!("id: {:?}", draft.id);
 
     let id = &draft.id;
 

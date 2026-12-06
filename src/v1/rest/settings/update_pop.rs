@@ -24,7 +24,6 @@ pub async fn gmail_pop_update<V: Yields<HttpSend>>(
     settings: GmailPopSettings,
 ) -> Result<GmailPopSettings, GmailSendError> {
     debug!("prepare gmail pop settings update");
-    trace!("settings: {settings:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "pop"])?;
     let request = gmail_request_json(http_auth, "PUT", url, &settings)?;

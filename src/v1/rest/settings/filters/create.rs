@@ -24,7 +24,6 @@ pub async fn gmail_filter_create<V: Yields<HttpSend>>(
     filter: &GmailFilter,
 ) -> Result<GmailFilter, GmailSendError> {
     debug!("prepare gmail filter creation");
-    trace!("filter: {filter:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "filters"])?;
     let request = gmail_request_json(http_auth, "POST", url, filter)?;

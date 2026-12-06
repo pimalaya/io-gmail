@@ -23,7 +23,7 @@ pub async fn gmail_label_update<V: Yields<HttpSend>>(
     label: &GmailLabel,
 ) -> Result<GmailLabel, GmailSendError> {
     debug!("prepare gmail label update");
-    trace!("label: {label:?}");
+    trace!("id: {:?}", label.id);
 
     if label.name.trim().is_empty() {
         let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());

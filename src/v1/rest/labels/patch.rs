@@ -23,7 +23,7 @@ pub async fn gmail_label_patch<V: Yields<HttpSend>>(
     label: &GmailLabel,
 ) -> Result<GmailLabel, GmailSendError> {
     debug!("prepare gmail label patch");
-    trace!("label: {label:?}");
+    trace!("id: {:?}", label.id);
 
     let id = &label.id;
     let url = gmail_api_url(&["users", user_id, "labels", id])?;

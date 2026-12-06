@@ -337,6 +337,7 @@ pub fn gmail_request_with(
     debug!("prepare request to send");
     trace!("method: {method}");
     trace!("url: {}", HttpUrlLog(url.as_str()));
+    trace!("body: {} bytes", body.len());
 
     let mut request = HttpRequest::get(url)
         .header("Accept", "application/json")

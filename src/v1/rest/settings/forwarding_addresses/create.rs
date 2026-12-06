@@ -25,7 +25,7 @@ pub async fn gmail_forwarding_address_create<V: Yields<HttpSend>>(
     address: &GmailForwardingAddress,
 ) -> Result<GmailForwardingAddress, GmailSendError> {
     debug!("prepare gmail forwarding address creation");
-    trace!("address: {address:?}");
+    trace!("forwarding_email: {:?}", address.forwarding_email);
 
     let url = gmail_api_url(&["users", user_id, "settings", "forwardingAddresses"])?;
     let request = gmail_request_json(http_auth, "POST", url, address)?;

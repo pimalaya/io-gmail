@@ -24,7 +24,6 @@ pub async fn gmail_vacation_update<V: Yields<HttpSend>>(
     settings: GmailVacationSettings,
 ) -> Result<GmailVacationSettings, GmailSendError> {
     debug!("prepare gmail vacation settings update");
-    trace!("settings: {settings:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "vacation"])?;
     let request = gmail_request_json(http_auth, "PUT", url, &settings)?;

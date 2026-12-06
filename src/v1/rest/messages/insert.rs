@@ -28,7 +28,6 @@ pub async fn gmail_message_insert<V: Yields<HttpSend>>(
     deleted: bool,
 ) -> Result<GmailMessage, GmailSendError> {
     debug!("prepare gmail message insertion");
-    trace!("message: {message:?}");
 
     let mut url = gmail_api_url(&["users", user_id, "messages"])?;
 

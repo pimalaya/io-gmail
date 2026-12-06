@@ -22,7 +22,6 @@ pub async fn gmail_label_create<V: Yields<HttpSend>>(
     label: &GmailLabel,
 ) -> Result<GmailLabel, GmailSendError> {
     debug!("prepare gmail label for creation");
-    trace!("label: {label:?}");
 
     if label.name.trim().is_empty() {
         let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());

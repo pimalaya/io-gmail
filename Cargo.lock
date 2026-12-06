@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#910c3087c06fd9fa5dd14f37c9c1259556483f4c"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#a9cc39d66fa493e0f186230cd99cdd131e3ec937"
 dependencies = [
  "base64-codec",
  "httparse",

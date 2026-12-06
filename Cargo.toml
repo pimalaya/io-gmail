@@ -48,6 +48,11 @@ path = "tests/history_poll.rs"
 required-features = ["client"]
 
 [[test]]
+name = "logs"
+path = "tests/logs.rs"
+required-features = ["client"]
+
+[[test]]
 name = "memory"
 path = "tests/memory.rs"
 required-features = ["client"]

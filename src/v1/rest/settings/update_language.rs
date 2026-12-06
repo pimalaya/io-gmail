@@ -24,7 +24,6 @@ pub async fn gmail_language_update<V: Yields<HttpSend>>(
     settings: GmailLanguageSettings,
 ) -> Result<GmailLanguageSettings, GmailSendError> {
     debug!("prepare gmail language settings update");
-    trace!("settings: {settings:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "language"])?;
     let request = gmail_request_json(http_auth, "PUT", url, &settings)?;

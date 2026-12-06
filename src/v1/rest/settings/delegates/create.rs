@@ -24,7 +24,7 @@ pub async fn gmail_delegate_create<V: Yields<HttpSend>>(
     delegate: &GmailDelegate,
 ) -> Result<GmailDelegate, GmailSendError> {
     debug!("prepare gmail delegate creation");
-    trace!("delegate: {delegate:?}");
+    trace!("delegate_email: {:?}", delegate.delegate_email);
 
     let url = gmail_api_url(&["users", user_id, "settings", "delegates"])?;
     let request = gmail_request_json(http_auth, "POST", url, delegate)?;

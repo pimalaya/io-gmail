@@ -38,7 +38,6 @@ pub async fn gmail_message_import<V: Yields<HttpSend>>(
     params: GmailMessageImportParams,
 ) -> Result<GmailMessage, GmailSendError> {
     debug!("prepare gmail message import");
-    trace!("message: {message:?}");
     trace!("params: {params:?}");
 
     let mut url = gmail_api_url(&["users", user_id, "messages", "import"])?;
