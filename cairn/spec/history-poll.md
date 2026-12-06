@@ -6,47 +6,52 @@ status: current
 
 # History poll
 
-How `GmailHistoryPoll` watches a mailbox: where it starts, what it reports and how it stops.
+How `gmail_history_poll` watches a mailbox, one round per call: where a round starts, what it reports and when it fails.
+
+### Requirement: A history poll round asks nothing but HTTP
+`gmail_history_poll(io, auth, user_id, mailbox, history_id)` SHALL run one round and give a `GmailHistoryPollEvent` carrying the cursor of the next round (`history_id()`): without `history_id`, `Started` with the cursor of `users.getProfile`; with one, `Diff` with the changes since it, or `Expired` with the cursor of `users.getProfile` when the listing answers 404. It SHALL ask no clock and no sleep: the caller runs the next round `GMAIL_HISTORY_POLL_INTERVAL` (30 s) later. A listing naming no cursor SHALL leave the one given.
+
+#### Scenario: A watch from scratch
+- GIVEN a profile whose history id is `100`
+- WHEN a round runs without a cursor
+- THEN it gives `Started("100")` after one `users.getProfile` request
 
 ### Requirement: The watch starts from the profile or from a stored cursor
-`GmailHistoryPoll::new` SHALL take its history cursor from `users.getProfile`, then sleep before its first tick. `GmailHistoryPoll::resume_from` SHALL take the cursor the caller stored and run its first tick at once, without a profile request and without sleeping. Both SHALL fail with `GmailHistoryPollError::MissingHistoryId` when the cursor is missing or empty, and no `users.history.list` request SHALL carry an empty `startHistoryId`.
+A round without a cursor SHALL take it from `users.getProfile` and give `Started`, nothing listed. A round with the cursor the caller stored SHALL list from it at once, without a profile request. Both SHALL fail with `GmailHistoryPollError::MissingHistoryId` when the cursor is missing or empty, the empty one before any request, and no `users.history.list` request SHALL carry an empty `startHistoryId`.
 
 #### Scenario: A cursor stored from the last diff
 - GIVEN the cursor `100`
-- WHEN the watch is built by `resume_from` and resumed
-- THEN its first request is `users.history.list` with `startHistoryId=100`, and its first event is a diff
+- WHEN a round runs from it
+- THEN its first request is `users.history.list` with `startHistoryId=100`, and it gives a diff
 
 #### Scenario: A profile without history id
 - GIVEN a profile answer carrying no `historyId`
-- WHEN the watch built by `new` reads it
-- THEN it completes with `MissingHistoryId` and sends no listing
+- WHEN a round runs without a cursor
+- THEN it fails with `MissingHistoryId` and sends no listing
 
-### Requirement: The token can be replaced between ticks
-Every request SHALL carry the value `GmailHistoryPoll::auth` holds when the request is built, and the first listing of a tick SHALL be built after the sleep, when the watch is resumed.
+### Requirement: The token can be replaced between rounds
+Every request of a round SHALL carry the `auth` the round was given, so that a caller replaces an expiring token between two rounds.
 
-#### Scenario: A token replaced during the sleep
-- GIVEN a watch yielding `WantsSleep`
-- WHEN the caller replaces `auth`, then resumes
-- THEN the listing of the next tick carries the new token
+#### Scenario: A token replaced between rounds
+- GIVEN a round that gave the cursor `200`
+- WHEN the next round runs with another token
+- THEN its listing carries `startHistoryId=200` and the new token
 
 ### Requirement: An expired cursor is reported
-When `users.history.list` answers 404, the watch SHALL take the current cursor from `users.getProfile`, then yield `GmailHistoryPollYield::Expired` carrying it, then sleep. It SHALL NOT start over without that event. The new cursor is taken before the event so that a full resync run by the caller on receiving it overlaps the next diffs, leaving no gap.
+When `users.history.list` answers 404, the round SHALL take the current cursor from `users.getProfile`, then give `GmailHistoryPollEvent::Expired` carrying it. It SHALL NOT start over without that event. The new cursor is taken before the event so that a full resync run by the caller on receiving it overlaps the next diffs, leaving no gap.
 
 #### Scenario: A cursor out of the retained window
-- GIVEN a watch whose listing answers 404, then a profile whose history id is `300`
-- WHEN the watch is resumed
-- THEN it yields `Expired("300")`, then `WantsSleep`
+- GIVEN a round whose listing answers 404, then a profile whose history id is `300`
+- WHEN the round runs
+- THEN it gives `Expired("300")` after two requests
 
-### Requirement: A tick is reported whole or not at all
-A message added in a tick and gone when fetched (404) SHALL be left out of the diff. Any other error on a message fetch, a listing or a profile SHALL complete the watch with that error, without a diff for the tick, so that the cursor of the last diff still covers what was not reported.
+### Requirement: A round is reported whole or not at all
+A message added in a round and gone when fetched (404) SHALL be left out of the diff. Any other error on a message fetch, a listing or a profile SHALL fail the round with that error, without a diff, so that the cursor given still covers what was not reported.
 
 #### Scenario: A throttled message fetch
-- GIVEN a tick listing two added messages, the fetch of the first answering 429
-- WHEN the watch is resumed
-- THEN it completes with the rate limit error, yields no diff and does not fetch the second
+- GIVEN a round listing two added messages, the fetch of the first answering 429
+- WHEN the round runs
+- THEN it fails with the rate limit error, gives no diff and does not fetch the second
 
-### Requirement: The listing of a tick is bounded
-A tick SHALL read at most `GMAIL_HISTORY_POLL_MAX_PAGES` pages, completing with `GmailHistoryPollError::TooManyPages` when the last of them names a next page, and SHALL complete with `GmailHistoryPollError::RepeatedPageToken` when a page names as next the token it was asked with.
-
-### Requirement: A completed watch stays completed
-Once the watch completed with an error, every further resume SHALL complete with `GmailHistoryPollError::Completed`, and SHALL NOT panic.
+### Requirement: The listing of a round is bounded
+A round SHALL read at most `GMAIL_HISTORY_POLL_MAX_PAGES` pages, failing with `GmailHistoryPollError::TooManyPages` when the last of them names a next page, and SHALL fail with `GmailHistoryPollError::RepeatedPageToken` when a page names as next the token it was asked with.

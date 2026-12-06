@@ -2,50 +2,36 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/patch>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::send_as::GmailSendAs,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::send_as::GmailSendAs,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// I/O-free coroutine patching a send-as alias of a Gmail account
 /// (`users.settings.sendAs.patch`).
-pub struct GmailSendAsPatch {
-    send: GmailSend<GmailSendAs>,
-}
+///
+/// Sends the `users.settings.sendAs.patch` request for the given alias.
+pub async fn gmail_send_as_patch<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    send_as_email: &str,
+    send_as: &GmailSendAs,
+) -> Result<GmailSendAs, GmailSendError> {
+    debug!("prepare gmail send-as alias patch");
+    trace!("send_as: {send_as:?}");
 
-impl GmailSendAsPatch {
-    /// Builds the `users.settings.sendAs.patch` request for the given alias.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        send_as_email: &str,
-        send_as: &GmailSendAs,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail send-as alias patch");
-        trace!("send_as: {send_as:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "sendAs", send_as_email])?;
+    let request = gmail_request_json(auth, "PATCH", url, send_as)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "sendAs", send_as_email])?;
-        let send = GmailSend::patch_json(auth, url, send_as)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("send-as alias patched");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailSendAsPatch {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailSendAs>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("send-as alias patched");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

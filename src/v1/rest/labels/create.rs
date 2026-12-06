@@ -2,53 +2,39 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/create>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::labels::GmailLabel,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::labels::GmailLabel,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// I/O-free coroutine creating a Gmail label (`users.labels.create`).
-pub struct GmailLabelCreate {
-    send: GmailSend<GmailLabel>,
-}
+///
+/// Sends the `users.labels.create` request from the given label.
+pub async fn gmail_label_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    label: &GmailLabel,
+) -> Result<GmailLabel, GmailSendError> {
+    debug!("prepare gmail label for creation");
+    trace!("label: {label:?}");
 
-impl GmailLabelCreate {
-    /// Builds the `users.labels.create` request from the given label.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        label: &GmailLabel,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail label for creation");
-        trace!("label: {label:?}");
-
-        if label.name.trim().is_empty() {
-            let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());
-            return Err(err);
-        }
-
-        let url = gmail_api_url(&["users", user_id, "labels"])?;
-        let send = GmailSend::post_json(auth, url, label)?;
-
-        Ok(Self { send })
+    if label.name.trim().is_empty() {
+        let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GmailCoroutine for GmailLabelCreate {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailLabel>, GmailSendError>;
+    let url = gmail_api_url(&["users", user_id, "labels"])?;
+    let request = gmail_request_json(auth, "POST", url, label)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("label created");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    let out = gmail_send(io, request).await?;
+
+    debug!("label created");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

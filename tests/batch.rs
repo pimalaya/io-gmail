@@ -9,17 +9,17 @@ use std::time::Duration;
 
 use io_gmail::v1::{
     batch::{
-        GMAIL_BATCH_MAX_REQUESTS, GmailBatch, GmailBatchRequest, GmailBatchResponse,
-        GmailBatchResponseError,
+        GMAIL_BATCH_MAX_REQUESTS, GmailBatchRequest, GmailBatchResponse, GmailBatchResponseError,
+        gmail_batch,
     },
-    rest::messages::{GmailMessage, GmailMessageFormat, modify::GmailMessageModify},
+    rest::messages::{GmailMessage, GmailMessageFormat, modify::gmail_message_modify},
     send::{GMAIL_API_BASE, GmailSendError},
 };
 use io_http::rfc6750::bearer::HttpAuthBearer;
 use serde_json::{Value, json};
 use url::Url;
 
-use common::{batch_part, batch_response, http_response, json_response, run};
+use common::{IO, batch_part, batch_response, http_response, json_response, refused, run};
 
 const BOUNDARY: &str = "batch_7Tq1kZ0yAAQ_ABrG3kyLhb0AAAA";
 
@@ -100,11 +100,11 @@ fn run_batch(
     requests: &[GmailBatchRequest],
     body: &str,
 ) -> (Vec<GmailBatchResponse<GmailMessage>>, String) {
-    let mut coroutine = GmailBatch::<GmailMessage>::new(&auth(), requests).unwrap();
-    let (ret, written) = run(&mut coroutine, &batch_response(BOUNDARY, body));
-    let out = ret.unwrap();
-    assert!(out.keep_alive);
-    (out.response, String::from_utf8(written).unwrap())
+    let (ret, written) = run(
+        gmail_batch::<_, GmailMessage>(IO, &auth(), requests),
+        &batch_response(BOUNDARY, body),
+    );
+    (ret.unwrap(), String::from_utf8(written).unwrap())
 }
 
 #[test]
@@ -289,7 +289,6 @@ fn keeps_each_call_error() {
                 "PERMISSION_DENIED",
             ),
         ),
-        // NOTE: no part for c6
         close(),
     ]
     .concat();
@@ -375,9 +374,11 @@ fn reads_quoted_boundary_and_preamble() {
         body.as_bytes(),
     );
 
-    let mut coroutine = GmailBatch::<GmailMessage>::new(&auth(), &requests).unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
-    let responses = ret.unwrap().response;
+    let (ret, _) = run(
+        gmail_batch::<_, GmailMessage>(IO, &auth(), &requests),
+        &response,
+    );
+    let responses = ret.unwrap();
 
     assert_eq!(responses[0].result.as_ref().unwrap().id, "e1");
 }
@@ -400,9 +401,11 @@ fn reads_any_get_call() {
     ]
     .concat();
 
-    let mut coroutine = GmailBatch::<serde_json::Value>::new(&auth(), &requests).unwrap();
-    let (ret, written) = run(&mut coroutine, &batch_response(BOUNDARY, &body));
-    let responses = ret.unwrap().response;
+    let (ret, written) = run(
+        gmail_batch::<_, serde_json::Value>(IO, &auth(), &requests),
+        &batch_response(BOUNDARY, &body),
+    );
+    let responses = ret.unwrap();
 
     let written = String::from_utf8(written).unwrap();
     assert!(
@@ -477,8 +480,10 @@ fn surfaces_outer_errors() {
             "UNAUTHENTICATED",
         ),
     );
-    let mut coroutine = GmailBatch::<GmailMessage>::new(&auth(), &[metadata_get("f1")]).unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(
+        gmail_batch::<_, GmailMessage>(IO, &auth(), &[metadata_get("f1")]),
+        &response,
+    );
     let err = ret.unwrap_err();
 
     assert_eq!(err.status(), Some(401));
@@ -488,16 +493,22 @@ fn surfaces_outer_errors() {
 #[test]
 fn refuses_non_multipart_answers() {
     let response = json_response("HTTP/1.1 200 OK", "{}");
-    let mut coroutine = GmailBatch::<GmailMessage>::new(&auth(), &[metadata_get("g1")]).unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(
+        gmail_batch::<_, GmailMessage>(IO, &auth(), &[metadata_get("g1")]),
+        &response,
+    );
 
     assert!(matches!(ret.unwrap_err(), GmailSendError::ParseResponse(_)));
 }
 
 #[test]
 fn refuses_invalid_batches() {
-    let new = |requests: &[GmailBatchRequest]| GmailBatch::<GmailMessage>::new(&auth(), requests);
-    let invalid = |result: Result<_, _>| matches!(result, Err(GmailSendError::InvalidRequest(_)));
+    let new = |requests: &[GmailBatchRequest]| {
+        refused(gmail_batch::<_, GmailMessage>(IO, &auth(), requests))
+    };
+    let invalid = |result: Option<Result<_, _>>| {
+        matches!(result, Some(Err(GmailSendError::InvalidRequest(_))))
+    };
 
     assert!(invalid(new(&[])));
 
@@ -505,7 +516,7 @@ fn refuses_invalid_batches() {
         .map(|i| metadata_get(&format!("m{i}")))
         .collect();
     assert!(invalid(new(&too_many)));
-    assert!(new(&too_many[..GMAIL_BATCH_MAX_REQUESTS]).is_ok());
+    assert!(new(&too_many[..GMAIL_BATCH_MAX_REQUESTS]).is_none());
 
     assert!(invalid(new(&[metadata_get("h1"), metadata_get("h1")])));
 
@@ -531,19 +542,26 @@ fn refuses_fragment_in_request_path() {
         path: "/gmail/v1/users/me/messages/k1#frag".into(),
         ..Default::default()
     };
-    let result = GmailBatch::<GmailMessage>::new(&auth(), &[request]);
+    let result = refused(gmail_batch::<_, GmailMessage>(IO, &auth(), &[request]));
 
-    assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
+    assert!(matches!(
+        result,
+        Some(Err(GmailSendError::InvalidRequest(_)))
+    ));
 }
 
 #[test]
 fn refuses_tokens_holding_control_characters() {
     for token in ["fake\n", "fake\r\nX-Injected: 1"] {
         let auth = HttpAuthBearer::new(token);
-        let result = GmailBatch::<GmailMessage>::new(&auth, &[metadata_get("l1")]);
+        let result = refused(gmail_batch::<_, GmailMessage>(
+            IO,
+            &auth,
+            &[metadata_get("l1")],
+        ));
 
         assert!(
-            matches!(result, Err(GmailSendError::InvalidRequest(_))),
+            matches!(result, Some(Err(GmailSendError::InvalidRequest(_)))),
             "token {token:?} reached the Authorization header"
         );
     }
@@ -564,14 +582,18 @@ fn message_writes() -> [GmailBatchRequest; 5] {
 #[test]
 fn writes_message_writes() {
     let starred = ["STARRED".to_string()];
-    let mut modify = GmailMessageModify::new(&auth(), "me", "m1", &starred, &[]).unwrap();
     let response = json_response("HTTP/1.1 200 OK", &message_json("m1", ""));
-    let (_, written) = run(&mut modify, &response);
+    let (_, written) = run(
+        gmail_message_modify(IO, &auth(), "me", "m1", &starred, &[]),
+        &response,
+    );
     let written = String::from_utf8(written).unwrap();
     let (_, json) = written.split_once("\r\n\r\n").unwrap();
 
-    let mut coroutine = GmailBatch::<Value>::new(&auth(), &message_writes()).unwrap();
-    let (_, written) = run(&mut coroutine, &batch_response(BOUNDARY, &close()));
+    let (_, written) = run(
+        gmail_batch::<_, Value>(IO, &auth(), &message_writes()),
+        &batch_response(BOUNDARY, &close()),
+    );
     let written = String::from_utf8(written).unwrap();
     let (boundary, body) = split_written(&written);
 
@@ -666,9 +688,11 @@ fn reads_an_answer_per_write() {
     ]
     .concat();
 
-    let mut coroutine = GmailBatch::<Value>::new(&auth(), &message_writes()).unwrap();
-    let (ret, _) = run(&mut coroutine, &batch_response(BOUNDARY, &body));
-    let responses = ret.unwrap().response;
+    let (ret, _) = run(
+        gmail_batch::<_, Value>(IO, &auth(), &message_writes()),
+        &batch_response(BOUNDARY, &body),
+    );
+    let responses = ret.unwrap();
 
     let statuses: Vec<_> = responses.iter().map(|r| r.status).collect();
     assert_eq!(
@@ -689,8 +713,11 @@ fn reads_an_answer_per_write() {
 
 #[test]
 fn refuses_invalid_write_calls() {
-    let new = |requests: &[GmailBatchRequest]| GmailBatch::<Value>::new(&auth(), requests);
-    let invalid = |result: Result<_, _>| matches!(result, Err(GmailSendError::InvalidRequest(_)));
+    let new =
+        |requests: &[GmailBatchRequest]| refused(gmail_batch::<_, Value>(IO, &auth(), requests));
+    let invalid = |result: Option<Result<_, _>>| {
+        matches!(result, Some(Err(GmailSendError::InvalidRequest(_))))
+    };
     let call = |method: &str, body: Option<&str>| GmailBatchRequest {
         id: "w1".into(),
         method: method.into(),
@@ -699,7 +726,7 @@ fn refuses_invalid_write_calls() {
     };
 
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
-        assert!(new(&[call(method, None)]).is_ok(), "{method} refused");
+        assert!(new(&[call(method, None)]).is_none(), "{method} refused");
     }
 
     for method in ["", "get", "HEAD", "OPTIONS", "POST /x HTTP/1.1\r\n"] {
@@ -707,10 +734,12 @@ fn refuses_invalid_write_calls() {
     }
 
     assert!(invalid(new(&[call("GET", Some("{}"))])));
-    assert!(new(&[call("DELETE", Some("{}"))]).is_ok());
+    assert!(new(&[call("DELETE", Some("{}"))]).is_none());
 
-    let mut coroutine = new(&[call("PATCH", Some("{}"))]).unwrap();
-    let (_, written) = run(&mut coroutine, &batch_response(BOUNDARY, &close()));
+    let patch = [call("PATCH", Some("{}"))];
+    let auth = auth();
+    let coroutine = gmail_batch::<_, Value>(IO, &auth, &patch);
+    let (_, written) = run(coroutine, &batch_response(BOUNDARY, &close()));
     let written = String::from_utf8(written).unwrap();
     let (boundary, _) = split_written(&written);
     let body = format!("{{\"name\":\"\r\n--{boundary}--\r\n\"}}");

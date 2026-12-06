@@ -4,17 +4,14 @@
 
 use alloc::vec::Vec;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::send_as::GmailSendAs,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::send_as::GmailSendAs,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Response wrapping the send-as aliases of a Gmail account.
@@ -28,31 +25,23 @@ pub struct GmailSendAsListResponse {
 
 /// I/O-free coroutine listing the send-as aliases of a Gmail account
 /// (`users.settings.sendAs.list`).
-pub struct GmailSendAsList {
-    send: GmailSend<GmailSendAsListResponse>,
-}
+///
+/// Sends the `users.settings.sendAs.list` request for the given user.
+pub async fn gmail_send_as_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+) -> Result<GmailSendAsListResponse, GmailSendError> {
+    debug!("prepare gmail send-as aliases listing");
+    trace!("user_id: {user_id:?}");
 
-impl GmailSendAsList {
-    /// Builds the `users.settings.sendAs.list` request for the given user.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail send-as aliases listing");
-        trace!("user_id: {user_id:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "sendAs"])?;
+    let request = gmail_request(auth, "GET", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "sendAs"])?;
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("send-as aliases listed");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailSendAsList {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailSendAsListResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("send-as aliases listed");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

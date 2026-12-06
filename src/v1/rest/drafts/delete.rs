@@ -2,41 +2,31 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/delete>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
 /// Gmail REST draft deletion, yielding no response body.
-pub struct GmailDraftDelete {
-    send: GmailSend<GmailNoResponse>,
-}
+///
+/// Sends the `users.drafts.delete` request for the given draft id.
+pub async fn gmail_draft_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail draft deletion");
+    trace!("id: {id:?}");
 
-impl GmailDraftDelete {
-    /// Builds the `users.drafts.delete` request for the given draft id.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail draft deletion");
-        trace!("id: {id:?}");
+    let url = gmail_api_url(&["users", user_id, "drafts", id])?;
+    let request = gmail_request(auth, "DELETE", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "drafts", id])?;
-        let send = GmailSend::delete(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("draft deleted");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailDraftDelete {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("draft deleted");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

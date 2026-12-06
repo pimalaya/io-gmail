@@ -2,45 +2,34 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getImap>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::GmailImapSettings,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::GmailImapSettings,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// I/O-free coroutine getting the Gmail IMAP access settings
 /// (`users.settings.getImap`).
-pub struct GmailImapGet {
-    send: GmailSend<GmailImapSettings>,
-}
+///
+/// Sends the `users.settings.getImap` request for the given user.
+pub async fn gmail_imap_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+) -> Result<GmailImapSettings, GmailSendError> {
+    debug!("prepare gmail imap settings retrieval");
+    trace!("user_id: {user_id:?}");
 
-impl GmailImapGet {
-    /// Builds the `users.settings.getImap` request for the given user.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail imap settings retrieval");
-        trace!("user_id: {user_id:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "imap"])?;
+    let request = gmail_request(auth, "GET", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "imap"])?;
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("imap settings retrieved");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailImapGet {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailImapSettings>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("imap settings retrieved");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

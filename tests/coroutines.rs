@@ -11,16 +11,16 @@ use io_gmail::v1::{
     rest::{
         history::{
             GmailHistoryType,
-            list::{GmailHistoryList, GmailHistoryListParams},
+            list::{GmailHistoryListParams, gmail_history_list},
         },
         labels::{
-            GmailLabel, GmailLabelListVisibility, GmailLabelType, create::GmailLabelCreate,
-            delete::GmailLabelDelete, list::GmailLabelsList, patch::GmailLabelPatch,
-            update::GmailLabelUpdate,
+            GmailLabel, GmailLabelListVisibility, GmailLabelType, create::gmail_label_create,
+            delete::gmail_label_delete, list::gmail_labels_list, patch::gmail_label_patch,
+            update::gmail_label_update,
         },
         messages::{
             GmailMessageListVisibility, decode_raw, encode_raw,
-            list::{GmailMessagesList, GmailMessagesListParams},
+            list::{GmailMessagesListParams, gmail_messages_list},
         },
         settings::{
             GmailAutoForwarding, GmailDisposition, GmailExpungeBehavior, GmailImapSettings,
@@ -29,13 +29,13 @@ use io_gmail::v1::{
             forwarding_addresses::GmailForwardingAddress,
             send_as::{GmailSecurityMode, GmailSendAs},
         },
-        users::get_profile::GmailProfileGet,
+        users::get_profile::gmail_profile_get,
     },
     send::{GmailSendError, parse_api_error},
 };
 use io_http::rfc6750::bearer::HttpAuthBearer;
 
-use common::{empty_response, http_response, json_response, run};
+use common::{IO, empty_response, http_response, json_response, refused, run};
 
 fn auth() -> HttpAuthBearer {
     HttpAuthBearer::new("fake-token")
@@ -47,12 +47,11 @@ fn gets_profile() {
         "HTTP/1.1 200 OK",
         r#"{"emailAddress":"me@example.com","messagesTotal":12,"threadsTotal":8}"#,
     );
-    let mut coroutine = GmailProfileGet::new(&auth(), "me").unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(gmail_profile_get(IO, &auth(), "me"), &response);
     let out = ret.unwrap();
 
-    assert_eq!(out.response.email_address, "me@example.com");
-    assert_eq!(out.response.messages_total, Some(12));
+    assert_eq!(out.email_address, "me@example.com");
+    assert_eq!(out.messages_total, Some(12));
 }
 
 #[test]
@@ -61,12 +60,11 @@ fn lists_labels() {
         "HTTP/1.1 200 OK",
         r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"}]}"#,
     );
-    let mut coroutine = GmailLabelsList::new(&auth(), "me").unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
     let out = ret.unwrap();
 
-    assert_eq!(out.response.labels.len(), 1);
-    assert_eq!(out.response.labels[0].id, "INBOX");
+    assert_eq!(out.labels.len(), 1);
+    assert_eq!(out.labels[0].id, "INBOX");
 }
 
 #[test]
@@ -81,10 +79,9 @@ fn creates_label_with_visibilities() {
         message_list_visibility: Some(GmailMessageListVisibility::Show),
         ..Default::default()
     };
-    let mut coroutine = GmailLabelCreate::new(&auth(), "me", &label).unwrap();
-    let (ret, written) = run(&mut coroutine, &response);
+    let (ret, written) = run(gmail_label_create(IO, &auth(), "me", &label), &response);
 
-    assert_eq!(ret.unwrap().response.id, "Label_1");
+    assert_eq!(ret.unwrap().id, "Label_1");
 
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -103,8 +100,11 @@ fn rejects_empty_label_name() {
         name: "  ".into(),
         ..Default::default()
     };
-    let result = GmailLabelCreate::new(&auth(), "me", &label);
-    assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
+    let result = refused(gmail_label_create(IO, &auth(), "me", &label));
+    assert!(matches!(
+        result,
+        Some(Err(GmailSendError::InvalidRequest(_)))
+    ));
 }
 
 #[test]
@@ -112,7 +112,9 @@ fn refuses_tokens_holding_control_characters() {
     for token in ["fake\n", "fake\r\nX-Injected: 1", "fa\tke", "fa\u{7f}ke"] {
         let auth = HttpAuthBearer::new(token);
 
-        let Err(GmailSendError::InvalidRequest(message)) = GmailProfileGet::new(&auth, "me") else {
+        let Some(Err(GmailSendError::InvalidRequest(message))) =
+            refused(gmail_profile_get(IO, &auth, "me"))
+        else {
             panic!("token {token:?} reached the Authorization header");
         };
 
@@ -131,10 +133,9 @@ fn updates_label_with_patch() {
         name: "renamed".into(),
         ..Default::default()
     };
-    let mut coroutine = GmailLabelPatch::new(&auth(), "me", &label).unwrap();
-    let (ret, written) = run(&mut coroutine, &response);
+    let (ret, written) = run(gmail_label_patch(IO, &auth(), "me", &label), &response);
 
-    assert_eq!(ret.unwrap().response.name, "renamed");
+    assert_eq!(ret.unwrap().name, "renamed");
 
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -146,8 +147,7 @@ fn updates_label_with_patch() {
 #[test]
 fn deletes_label() {
     let response = empty_response("HTTP/1.1 204 No Content");
-    let mut coroutine = GmailLabelDelete::new(&auth(), "me", "Label_1").unwrap();
-    let (ret, written) = run(&mut coroutine, &response);
+    let (ret, written) = run(gmail_label_delete(IO, &auth(), "me", "Label_1"), &response);
 
     ret.unwrap();
 
@@ -164,8 +164,7 @@ fn surfaces_api_errors() {
         "HTTP/1.1 403 Forbidden",
         r#"{"error":{"code":403,"message":"insufficient permissions"}}"#,
     );
-    let mut coroutine = GmailLabelsList::new(&auth(), "me").unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
 
     match ret.unwrap_err() {
         GmailSendError::Api(err) => {
@@ -220,9 +219,8 @@ fn reads_label_values_it_does_not_know() {
         "HTTP/1.1 200 OK",
         r#"{"labels":[{"id":"Label_1","name":"todo","type":"shared","messageListVisibility":"dim","labelListVisibility":"labelShowIfStarred"}]}"#,
     );
-    let mut coroutine = GmailLabelsList::new(&auth(), "me").unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
-    let label = &ret.unwrap().response.labels[0];
+    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
+    let label = &ret.unwrap().labels[0];
 
     assert_eq!(label.id, "Label_1");
     assert_eq!(label.label_type, Some(GmailLabelType::Unknown));
@@ -281,11 +279,15 @@ fn refuses_to_write_back_a_value_it_does_not_know() {
         label_list_visibility: Some(GmailLabelListVisibility::Unknown),
         ..Default::default()
     };
-    let result = GmailLabelUpdate::new(&auth(), "me", &label);
+    let result = refused(gmail_label_update(IO, &auth(), "me", &label));
 
-    assert!(matches!(result, Err(GmailSendError::SerializeRequest(_))));
+    assert!(matches!(
+        result,
+        Some(Err(GmailSendError::SerializeRequest(_)))
+    ));
 }
 
+/// The header wins over the envelope; its date form is not read.
 #[test]
 fn keeps_the_delay_to_retry_after() {
     let status = "HTTP/1.1 429 Too Many Requests";
@@ -306,7 +308,6 @@ fn keeps_the_delay_to_retry_after() {
         Some(Duration::from_secs(7))
     );
 
-    // NOTE: the date form of the header is not read.
     let date = [("Retry-After", "Fri, 13 Nov 2026 10:00:00 GMT")];
     assert_eq!(retry_after(&date, plain), None);
     assert_eq!(retry_after(&date, info), Some(Duration::from_millis(1500)));
@@ -324,13 +325,15 @@ fn decodes_padded_and_wrapped_raw_messages() {
     assert_eq!(decode_raw("SGVs\nbG8=\r\n").unwrap(), b"Hello");
 }
 
+/// `+` and `/` belong to the standard alphabet, not base64url.
 #[test]
 fn refuses_raw_messages_outside_base64url() {
-    // NOTE: `+` and `/` belong to the standard alphabet, not base64url.
     assert!(decode_raw("Pz8+Pz8/").is_err());
     assert!(decode_raw("SGVs!bG8").is_err());
 }
 
+/// None and the false flag vanish; the slice expands into one repeated key
+/// per element; field names come from the serde rename.
 #[test]
 fn serializes_params_into_query_pairs() {
     #[derive(serde::Serialize)]
@@ -354,9 +357,6 @@ fn serializes_params_into_query_pairs() {
 
     let pairs = to_query_pairs(&params).unwrap();
 
-    // NOTE: None and the false flag vanish; the slice expands into
-    // one repeated key per element; field names come from the serde
-    // rename.
     assert_eq!(
         pairs,
         vec![
@@ -392,8 +392,7 @@ fn refuses_params_it_cannot_flatten() {
 }
 
 fn api_error(response: &[u8]) -> GmailSendError {
-    let mut coroutine = GmailLabelsList::new(&auth(), "me").unwrap();
-    let (ret, _) = run(&mut coroutine, response);
+    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), response);
     ret.unwrap_err()
 }
 
@@ -519,9 +518,8 @@ fn lists_account_messages() {
         include_spam_trash: true,
         ..Default::default()
     };
-    let mut coroutine = GmailMessagesList::new(&auth(), "me", &params).unwrap();
-    let (ret, written) = run(&mut coroutine, &response);
-    let out = ret.unwrap().response;
+    let (ret, written) = run(gmail_messages_list(IO, &auth(), "me", &params), &response);
+    let out = ret.unwrap();
 
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -588,9 +586,8 @@ fn lists_account_history() {
         max_results: Some(500),
         ..Default::default()
     };
-    let mut coroutine = GmailHistoryList::new(&auth(), "me", &params).unwrap();
-    let (ret, written) = run(&mut coroutine, &response);
-    let out = ret.unwrap().response;
+    let (ret, written) = run(gmail_history_list(IO, &auth(), "me", &params), &response);
+    let out = ret.unwrap();
 
     let request = String::from_utf8_lossy(&written);
     assert!(
@@ -633,8 +630,7 @@ fn tells_expired_history_cursor() {
         start_history_id: "1",
         ..Default::default()
     };
-    let mut coroutine = GmailHistoryList::new(&auth(), "me", &params).unwrap();
-    let (ret, _) = run(&mut coroutine, &response);
+    let (ret, _) = run(gmail_history_list(IO, &auth(), "me", &params), &response);
     let err = ret.unwrap_err();
 
     assert!(err.is_history_expired());
@@ -644,4 +640,33 @@ fn tells_expired_history_cursor() {
         err.api().unwrap().google_status.as_deref(),
         Some("NOT_FOUND")
     );
+}
+
+/// A request the layer refuses before any byte of it was sent (a method
+/// that is no token, a scheme it does not speak) is no failure of the
+/// exchange: `http_send_error` gives `None` for it.
+#[cfg(feature = "std")]
+#[test]
+fn http_send_error_is_none_for_a_refusal() {
+    use io_gmail::v1::{
+        batch::{GmailBatchRequest, gmail_batch_with_url},
+        client::GmailClientError,
+        send::{gmail_request, gmail_send},
+    };
+    use serde_json::Value;
+    use url::Url;
+
+    let url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/profile").unwrap();
+    let request = gmail_request(&auth(), "GE T", url).unwrap();
+    let (sent, _) = run(gmail_send::<_, Value>(IO, request), &[]);
+    let err = GmailClientError::from(sent.unwrap_err());
+    assert!(err.http_send_error().is_none(), "{err:?}");
+
+    let url = Url::parse("ftp://gmail.googleapis.com/batch/gmail/v1").unwrap();
+    let requests = [GmailBatchRequest::message_delete("d1", "me", "m1").unwrap()];
+    let auth = auth();
+    let batch = gmail_batch_with_url::<_, Value>(IO, &auth, url, &requests);
+    let (sent, _) = run(batch, &[]);
+    let err = GmailClientError::from(sent.unwrap_err());
+    assert!(err.http_send_error().is_none(), "{err:?}");
 }

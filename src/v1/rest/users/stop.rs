@@ -2,44 +2,31 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users/stop>
 
-use alloc::vec::Vec;
-
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
 /// I/O-free coroutine stopping Gmail push notifications (`users.stop`).
-pub struct GmailStop {
-    send: GmailSend<GmailNoResponse>,
-}
+///
+/// Sends the `users.stop` request for the given user id (the
+/// mailbox owner, usually `me`).
+pub async fn gmail_stop<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail watch stop");
+    trace!("user_id: {user_id:?}");
 
-impl GmailStop {
-    /// Builds the `users.stop` request for the given user id (the
-    /// mailbox owner, usually `me`).
-    pub fn new(auth: &HttpAuthBearer, user_id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail watch stop");
-        trace!("user_id: {user_id:?}");
+    let url = gmail_api_url(&["users", user_id, "stop"])?;
+    let request = gmail_request(auth, "POST", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "stop"])?;
-        let send = GmailSend::with_method(auth, "POST", url, None, Vec::new())?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("watch stopped");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailStop {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("watch stopped");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

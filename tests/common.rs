@@ -1,35 +1,158 @@
-//! Shared offline test helpers: a scripted coroutine loop and canned
-//! HTTP response builders, so no test needs a network.
+//! Shared offline test helpers: hosts running a coroutine against canned
+//! answers, and canned HTTP response builders, so no test needs a
+//! network.
+//!
+//! [`run`] runs a coroutine inside io-http's real layer over canned
+//! response bytes, giving the bytes it wrote; [`script`] answers each
+//! `HttpSend` with a canned response, keeping the requests asked.
 
 #![allow(dead_code)]
 
-use io_gmail::coroutine::*;
+use std::{future::Future, pin::pin};
 
-/// Runs the coroutine to completion against one canned response,
-/// returning its terminal value and everything it wrote.
-pub fn run<C: GmailCoroutine<Yield = GmailYield>>(
-    coroutine: &mut C,
-    response: &[u8],
-) -> (C::Return, Vec<u8>) {
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    io::Io,
+    net::{Handle, Net, NetOutput, NetYield},
+    pump::{Pump, PumpState},
+};
+use io_http::{
+    coroutine::{Http, HttpOutput, HttpYield},
+    layer::{HttpLayer, http_layer},
+    rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+};
+
+/// The vocabulary token the tests run the coroutines with.
+pub const IO: Io<Http> = Io::new();
+
+/// The handle every connection of [`layered`] gets.
+const HANDLE: Handle = Handle(0);
+
+/// Runs the coroutine to completion inside io-http's layer against one
+/// canned response, returning its output and everything it wrote.
+pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
+    layered(coroutine, &[response])
+}
+
+/// Runs `coroutine` inside io-http's layer, over a network host handing
+/// the canned `reads` in order, then the end of the stream; gives the
+/// output and the bytes written.
+///
+/// Every connection gets the same handle, and the layer probes no idle
+/// connection, so the reads go to whichever exchange asks next.
+pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
+    let inner = pin!(coroutine);
+    let mut layer = HttpLayer::default();
+    layer.probe = false;
+    let outer = pin!(http_layer(Io::<Net>::new(), inner, &mut layer));
+    let mut buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
+    let mut pump = Pump::<Net, _, _>::new(outer, &mut buffers);
+    let mut reads = reads.iter();
     let mut written = Vec::new();
-    let mut fed = false;
-    let mut arg: Option<&[u8]> = None;
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            GmailCoroutineState::Complete(ret) => return (ret, written),
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(bytes)) => {
+    let output = loop {
+        let (request, mut answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
+        };
+
+        match request {
+            NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(HANDLE))),
+            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+            NetYield::Write((_, bytes)) => {
                 written.extend_from_slice(&bytes);
+                answer.reply(NetOutput::Write(Ok(())));
             }
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                if fed {
-                    arg = Some(&[]);
-                } else {
-                    fed = true;
-                    arg = Some(response);
+            NetYield::Close(handle) => {
+                answer.buffers().remove(handle);
+                answer.reply(NetOutput::Close(Ok(())));
+            }
+            NetYield::Read((handle, _)) => {
+                let mut rest = reads.next().copied().unwrap_or_default();
+
+                loop {
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = spare.len().min(rest.len());
+                    spare[..n].copy_from_slice(&rest[..n]);
+                    rest = &rest[n..];
+
+                    if rest.is_empty() {
+                        answer.filled(handle, n);
+                        break;
+                    }
+
+                    answer.buffers().filled(handle, n);
                 }
             }
         }
+    };
+
+    (output, written)
+}
+
+/// What a scripted run gave.
+pub struct Run<T> {
+    /// The output of the coroutine.
+    pub output: T,
+    /// The requests the coroutine asked, in order.
+    pub requests: Vec<HttpRequest>,
+}
+
+/// Runs `coroutine` answering each `HttpSend` with the next of
+/// `responses`, then checks every response was asked; panics when it
+/// asks past them.
+pub fn script<F: Future>(coroutine: F, responses: Vec<HttpResponse>) -> Run<F::Output> {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut responses = responses.into_iter();
+    let mut requests = Vec::new();
+
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: HttpYield::Send(params),
+                answer,
+            } => {
+                let response = responses.next().expect("no canned response left");
+                requests.push(params.request);
+                answer.reply(HttpOutput::Send(Ok(response)));
+            }
+            PumpState::Yielded { .. } => panic!("only HttpSend is answered"),
+            PumpState::Complete(output) => break output,
+        }
+    };
+
+    let left = responses.count();
+    assert_eq!(left, 0, "{left} responses never asked");
+
+    Run { output, requests }
+}
+
+/// The output of `coroutine` when it completes before asking anything,
+/// `None` when it asks a request.
+pub fn refused<F: Future>(coroutine: F) -> Option<F::Output> {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+
+    match pump.resume() {
+        PumpState::Yielded { .. } => None,
+        PumpState::Complete(output) => Some(output),
+    }
+}
+
+/// The wire bytes of `request`, as HTTP/1.1 writes them.
+pub fn wire(request: &HttpRequest) -> String {
+    let bytes = request.to_http_11_vec().expect("serialisable request");
+    String::from_utf8(bytes).expect("UTF-8 request")
+}
+
+/// A response of `status` carrying a JSON `body`.
+pub fn json(status: u16, body: &str) -> HttpResponse {
+    HttpResponse {
+        status: HttpStatusCode(status),
+        version: "HTTP/1.1".into(),
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.as_bytes().to_vec(),
     }
 }
 

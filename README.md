@@ -2,11 +2,10 @@
 
 Gmail REST API client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible state machines containing the whole Gmail REST logic, usable anywhere
-- Mid-level **light client** (`std` feature): a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client** (a TLS feature, `rustls-ring` by default): the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Gmail REST logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
+- **Client** (`std` feature, enabled by default): the `GmailClient` and `GmailClientAsync` trait pair, every method a default over one `run`, and `GmailClientStd`, a blocking client keeping one connection per origin
 
 ## Table of contents
 
@@ -22,23 +21,19 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: state machines with no socket, no async runtime and no forced I/O model; run them from any blocking, async or test harness (requires `client` feature, enabled by default).
+- **I/O-free coroutines**: plain `async fn`s with no socket, no async runtime and no forced I/O model; a host answers their HTTP requests with io-http's layer or an HTTP stack of its own (requires `client` feature, enabled by default).
 - **Full Gmail REST API v1 surface**: labels, messages, drafts, threads, history, settings and push notification management (see [API coverage](#api-coverage)).
 - **Batching**: up to 100 read calls in one HTTP request (Google advises 50 or fewer for Gmail), each answer matched back to its call with its own result, so throttled calls are retried alone and gone messages dropped.
-- **Poll-based mailbox watching**: an infinite watch built on the history API, emitting one Gmail-native diff per tick, resuming from a stored history cursor and reporting an expired one.
+- **Poll-based mailbox watching**: one round of a watch built on the history API, giving the next history cursor with one Gmail-native diff, or the current cursor when the one given expired; the caller waits between rounds.
 - **Bearer-token authentication**: requests carry the OAuth 2.0 access token you provide; minting and refreshing it stays under your control.
-- **Light client**: a standard, blocking client exposing one method per first-class verb over a stream you opened yourself (requires `std` feature).
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **Client**: a trait pair exposing one method per Gmail REST method over any transport, and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Gmail is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gmail/latest/features).
 
 ## API coverage
 
-The coroutines mirror the [Gmail REST API v1 reference](https://developers.google.com/gmail/api/reference/rest) one-to-one; every method below is an I/O-free coroutine:
+The coroutines mirror the [Gmail REST API v1 reference](https://developers.google.com/gmail/api/reference/rest) one-to-one; every method below is an I/O-free coroutine and a method of the client:
 
 | Resource                           | Methods                                                                                   |
 |------------------------------------|-------------------------------------------------------------------------------------------|
@@ -55,7 +50,7 @@ The coroutines mirror the [Gmail REST API v1 reference](https://developers.googl
 | users.settings.forwardingAddresses | list, get, create, delete                                                                 |
 | users.settings.sendAs              | list, get, create, update, patch, delete, verify                                          |
 
-On top of the plain methods, a batch coroutine sends many read calls (messages.get, or any other GET of the table) in one request to the [batch endpoint](https://developers.google.com/gmail/api/guides/batch), and a composed coroutine chains getProfile and history.list into an infinite poll-based mailbox watch, the polling alternative to the Pub/Sub push of watch and stop.
+On top of the plain methods, a batch coroutine sends many read calls (messages.get, or any other GET of the table) in one request to the [batch endpoint](https://developers.google.com/gmail/api/guides/batch), and a composed coroutine chains getProfile, history.list and messages.get into one round of a poll-based mailbox watch, the polling alternative to the Pub/Sub push of watch and stop.
 
 ## Usage
 

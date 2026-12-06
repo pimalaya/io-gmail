@@ -4,67 +4,54 @@
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::messages::GmailMessage,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::messages::GmailMessage,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// Gmail REST message label modification, wrapping the updated `GmailMessage`.
-pub struct GmailMessageModify {
-    send: GmailSend<GmailMessage>,
+///
+/// Sends the `users.messages.modify` request adding and removing
+/// the given label ids on the given message.
+///
+/// Fails with [`GmailSendError::InvalidRequest`] when both label
+/// lists are empty.
+pub async fn gmail_message_modify<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    add_label_ids: &[String],
+    remove_label_ids: &[String],
+) -> Result<GmailMessage, GmailSendError> {
+    debug!("prepare gmail message modification");
+    trace!("add_label_ids: {add_label_ids:?}");
+    trace!("remove_label_ids: {remove_label_ids:?}");
+
+    let url = gmail_message_modify_url(user_id, id)?;
+    let body = GmailMessageModifyRequest::new(add_label_ids, remove_label_ids)?;
+    let request = gmail_request_json(auth, "POST", url, &body)?;
+
+    let out = gmail_send(io, request).await?;
+
+    debug!("message modified");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }
 
-impl GmailMessageModify {
-    /// Builds the `users.messages.modify` request adding and removing
-    /// the given label ids on the given message.
-    ///
-    /// Fails with [`GmailSendError::InvalidRequest`] when both label
-    /// lists are empty.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        add_label_ids: &[String],
-        remove_label_ids: &[String],
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail message modification");
-        trace!("add_label_ids: {add_label_ids:?}");
-        trace!("remove_label_ids: {remove_label_ids:?}");
-
-        let url = Self::url(user_id, id)?;
-        let body = GmailMessageModifyRequest::new(add_label_ids, remove_label_ids)?;
-        let send = GmailSend::post_json(auth, url, &body)?;
-
-        Ok(Self { send })
-    }
-
-    /// Builds the `users.messages.modify` URL, shared with the batched
-    /// form of the same call
-    /// ([`GmailBatchRequest::message_modify`](crate::v1::batch::GmailBatchRequest::message_modify)).
-    pub fn url(user_id: &str, id: &str) -> Result<Url, GmailSendError> {
-        gmail_api_url(&["users", user_id, "messages", id, "modify"])
-    }
-}
-
-impl GmailCoroutine for GmailMessageModify {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailMessage>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("message modified");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+/// Builds the `users.messages.modify` URL, shared with the batched
+/// form of the same call ([`GmailBatchRequest::message_modify`][batch]).
+///
+/// [batch]: crate::v1::batch::GmailBatchRequest::message_modify
+pub fn gmail_message_modify_url(user_id: &str, id: &str) -> Result<Url, GmailSendError> {
+    gmail_api_url(&["users", user_id, "messages", id, "modify"])
 }
 
 /// The JSON body of `users.messages.modify`.

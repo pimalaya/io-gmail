@@ -2,55 +2,41 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/update>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::labels::GmailLabel,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::labels::GmailLabel,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// I/O-free coroutine updating a Gmail label (`users.labels.update`).
-pub struct GmailLabelUpdate {
-    send: GmailSend<GmailLabel>,
-}
+///
+/// Sends the `users.labels.update` request from the given label,
+/// whose id selects the label to update.
+pub async fn gmail_label_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    label: &GmailLabel,
+) -> Result<GmailLabel, GmailSendError> {
+    debug!("prepare gmail label update");
+    trace!("label: {label:?}");
 
-impl GmailLabelUpdate {
-    /// Builds the `users.labels.update` request from the given label,
-    /// whose id selects the label to update.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        label: &GmailLabel,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail label update");
-        trace!("label: {label:?}");
-
-        if label.name.trim().is_empty() {
-            let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());
-            return Err(err);
-        }
-
-        let id = &label.id;
-        let url = gmail_api_url(&["users", user_id, "labels", id])?;
-        let send = GmailSend::put_json(auth, url, label)?;
-
-        Ok(Self { send })
+    if label.name.trim().is_empty() {
+        let err = GmailSendError::InvalidRequest("Label name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GmailCoroutine for GmailLabelUpdate {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailLabel>, GmailSendError>;
+    let id = &label.id;
+    let url = gmail_api_url(&["users", user_id, "labels", id])?;
+    let request = gmail_request_json(auth, "PUT", url, label)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("label updated");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    let out = gmail_send(io, request).await?;
+
+    debug!("label updated");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

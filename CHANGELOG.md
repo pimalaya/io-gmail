@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING**: Ported the crate onto [io-free](https://github.com/pimalaya/io-free) and io-http's exchange request. Every coroutine is now an `async fn(io, ..)` asking io-http's `HttpSend` of its host, bound by `Yields<HttpSend>` only, in place of `GmailCoroutine::resume` with the `WantsRead` and `WantsWrite` yields. `GmailFooBar::new(..)` becomes `gmail_foo_bar(io, ..)`, its other arguments unchanged (`GmailLabelGet` is `gmail_label_get`, `GmailMessagesBatchDelete` is `gmail_messages_batch_delete`, `GmailProfileGet` is `gmail_profile_get`, `GmailStop` is `gmail_stop`, and so on); errors, params and resources keep their names. The `coroutine` module, `GmailCoroutine`, `GmailCoroutineState`, `GmailYield` and `gmail_try!` are gone. A host answers the requests with io-http's layer, or with an HTTP stack of its own; every request carries the default `NetProfile`.
+- **BREAKING**: Outputs no longer carry `keep_alive`: connections are the host's. Every coroutine returns its parsed response, `GmailSendOutput` is gone.
+- **BREAKING**: `GmailSend` is replaced by one exchange, `gmail_send(io, request)`, and the request builders `gmail_request(auth, method, url)`, `gmail_request_json(auth, method, url, body)` and `gmail_request_with(auth, method, url, content_type, body)` in place of `GmailSend::get`, `delete`, `post_json`, `put_json`, `patch_json` and `with_method`. The builders still refuse a token holding a control character with `InvalidRequest`; no request sets `Host` by hand any more, the host's serialiser writes it from the URL.
+- **BREAKING**: The URL helpers shared with the batch are free functions: `GmailMessageGet::url` is `gmail_message_get_url`, and likewise `gmail_message_modify_url`, `gmail_message_trash_url`, `gmail_message_untrash_url` and `gmail_message_delete_url`.
+- **BREAKING**: `GmailSendError::Send` embeds io-http's `HttpSendError` (`Connect` before any byte was written, `Net` once the exchange started, `Send` for what the exchange read, or a request refused before it was sent, which `HttpSendError::is_refused` tells) in place of `Http11SendError`, and `UnexpectedRedirect` carries the URL the redirect names, shown without its userinfo, query and fragment in its message and in the `Debug` of `GmailSendError`.
+- **BREAKING**: Only a 301, 302, 303, 307 or 308 carrying a location fails with `UnexpectedRedirect`: a 300, 304, 305 or 306 carrying one now fails as its status, `Api(status)`, none of them redirecting (io-http's `HttpRedirect::from_response`).
+- **BREAKING**: `GmailBatch::new` and `with_url` are `gmail_batch(io, auth, requests)` and `gmail_batch_with_url(io, auth, url, requests)`, one `HttpSend` each, returning the `Vec<GmailBatchResponse<T>>`.
+- **BREAKING**: `GmailHistoryPoll` becomes `gmail_history_poll(io, auth, user_id, mailbox, history_id)`, one round of the watch: without a cursor it gives `GmailHistoryPollEvent::Started` with the current one; with one it gives `Diff`, or `Expired` with the current cursor. Each event carries the cursor of the next round (`history_id()`). The coroutine never waits: the caller runs the next round `GMAIL_HISTORY_POLL_INTERVAL` (30 s) later. `GmailHistoryPollYield`, `resume_from`, the `auth` field and `GmailHistoryPollError::Completed` are gone.
+- **BREAKING**: `gmail_message_import` takes its flags as `GmailMessageImportParams` (`internal_date_source`, `deleted`, `never_mark_spam`, `process_for_calendar`).
+- **BREAKING**: The blocking client is the `GmailClient` and `GmailClientAsync` trait pair, every method of the REST surface (plus `batch` and `history_poll`) a default over `run`, `auth` and `user_id` (`GmailClientAsync` requiring `Send` only, its futures `Send`), and `GmailClientStd` implements it over io-http's `HttpClientStd` on pimalaya-stream's `NetHost`, one connection kept per origin. `GmailClientStd::new(token, opts)` takes no stream; `connect`, `set_stream`, the `stream` field and the `GmailStream` trait are gone. Methods return the parsed response. `GmailClientStdError` is renamed `GmailClientError`, with `Send`, `HistoryPoll` and `Transport` (a failure of an implementor's own transport).
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, and the `anyhow` dependency: an application picks its TLS provider on pimalaya-stream. `default` is now `["client", "std"]`; `client` pulls io-free, `std` io-http's `std` and pimalaya-stream with `net`.
+- **BREAKING**: `GmailClientStdConnectOptions` gains `read_timeout`, 30 s by default (`GMAIL_READ_TIMEOUT`, the read timeout `connect` set on its stream before), bounding the connect, the TLS handshake and each write too, each socket operation having the whole timeout; a caller building the options as a struct literal adds the field or `..Default::default()`.
+- The URLs the crate logs show their scheme, host, port and path only, never their userinfo, query or fragment, which may carry a token.
+
+### Added
+
+- `GmailClientStd::http`, the HTTP client underneath, and `GmailClientStd::default_alpn`, the ALPN list a Gmail TLS handshake offers (`["http/1.1"]`).
+- `v1::client::IO`, the vocabulary token every client method runs with.
+- `GmailClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain, `None` for a request refused before any byte of it was sent (`HttpSendError::is_refused`); `send_error` and `api`.
+
 ## [0.10.0] - 2026-11-21
 
 ### Changed

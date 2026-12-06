@@ -2,45 +2,34 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getLanguage>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::GmailLanguageSettings,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::GmailLanguageSettings,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// I/O-free coroutine getting the Gmail display language settings
 /// (`users.settings.getLanguage`).
-pub struct GmailLanguageGet {
-    send: GmailSend<GmailLanguageSettings>,
-}
+///
+/// Sends the `users.settings.getLanguage` request for the given user.
+pub async fn gmail_language_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+) -> Result<GmailLanguageSettings, GmailSendError> {
+    debug!("prepare gmail language settings retrieval");
+    trace!("user_id: {user_id:?}");
 
-impl GmailLanguageGet {
-    /// Builds the `users.settings.getLanguage` request for the given user.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail language settings retrieval");
-        trace!("user_id: {user_id:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "language"])?;
+    let request = gmail_request(auth, "GET", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "language"])?;
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("language settings retrieved");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailLanguageGet {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailLanguageSettings>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("language settings retrieved");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

@@ -2,51 +2,37 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/update>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::drafts::GmailDraft,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::drafts::GmailDraft,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// Gmail REST draft update, wrapping the updated `GmailDraft`.
-pub struct GmailDraftUpdate {
-    send: GmailSend<GmailDraft>,
-}
+///
+/// Sends the `users.drafts.update` request wrapping the given draft,
+/// addressed by its id.
+pub async fn gmail_draft_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    draft: &GmailDraft,
+) -> Result<GmailDraft, GmailSendError> {
+    debug!("prepare gmail draft update");
+    trace!("draft: {draft:?}");
 
-impl GmailDraftUpdate {
-    /// Builds the `users.drafts.update` request wrapping the given draft,
-    /// addressed by its id.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        draft: &GmailDraft,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail draft update");
-        trace!("draft: {draft:?}");
+    let id = &draft.id;
 
-        let id = &draft.id;
+    let url = gmail_api_url(&["users", user_id, "drafts", id])?;
+    let request = gmail_request_json(auth, "PUT", url, draft)?;
 
-        let url = gmail_api_url(&["users", user_id, "drafts", id])?;
-        let send = GmailSend::put_json(auth, url, draft)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("draft updated");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailDraftUpdate {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailDraft>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("draft updated");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

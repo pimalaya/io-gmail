@@ -2,80 +2,67 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/get>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        query::to_field_pairs,
-        rest::messages::{GmailMessage, GmailMessageFormat},
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    query::to_field_pairs,
+    rest::messages::{GmailMessage, GmailMessageFormat},
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Gmail REST message retrieval, wrapping a `GmailMessage` response.
-pub struct GmailMessageGet {
-    send: GmailSend<GmailMessage>,
+///
+/// Sends the `users.messages.get` request for the given message id.
+///
+/// `metadata_headers` filters the returned headers, and only
+/// applies when the format is [`GmailMessageFormat::Metadata`].
+pub async fn gmail_message_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    format: GmailMessageFormat,
+    metadata_headers: &[&str],
+) -> Result<GmailMessage, GmailSendError> {
+    debug!("prepare gmail message retrieval");
+    trace!("id: {id:?}");
+
+    let url = gmail_message_get_url(user_id, id, format, metadata_headers)?;
+    let request = gmail_request(auth, "GET", url)?;
+
+    let out = gmail_send(io, request).await?;
+
+    debug!("message retrieved");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }
 
-impl GmailMessageGet {
-    /// Builds the `users.messages.get` request for the given message id.
-    ///
-    /// `metadata_headers` filters the returned headers, and only
-    /// applies when the format is [`GmailMessageFormat::Metadata`].
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        format: GmailMessageFormat,
-        metadata_headers: &[&str],
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail message retrieval");
-        trace!("id: {id:?}");
+/// Builds the `users.messages.get` URL, shared with the batched
+/// form of the same call ([`GmailBatchRequest::message_get`][batch]).
+///
+/// [batch]: crate::v1::batch::GmailBatchRequest::message_get
+pub fn gmail_message_get_url(
+    user_id: &str,
+    id: &str,
+    format: GmailMessageFormat,
+    metadata_headers: &[&str],
+) -> Result<Url, GmailSendError> {
+    let mut url = gmail_api_url(&["users", user_id, "messages", id])?;
 
-        let url = Self::url(user_id, id, format, metadata_headers)?;
-        let send = GmailSend::get(auth, url)?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.extend_pairs(to_field_pairs("format", &format)?);
 
-        Ok(Self { send })
-    }
-
-    /// Builds the `users.messages.get` URL, shared with the batched
-    /// form of the same call
-    /// ([`GmailBatchRequest::message_get`](crate::v1::batch::GmailBatchRequest::message_get)).
-    pub fn url(
-        user_id: &str,
-        id: &str,
-        format: GmailMessageFormat,
-        metadata_headers: &[&str],
-    ) -> Result<Url, GmailSendError> {
-        let mut url = gmail_api_url(&["users", user_id, "messages", id])?;
-
-        {
-            let mut query = url.query_pairs_mut();
-            query.extend_pairs(to_field_pairs("format", &format)?);
-
-            if matches!(format, GmailMessageFormat::Metadata) {
-                for header in metadata_headers {
-                    query.append_pair("metadataHeaders", header);
-                }
+        if matches!(format, GmailMessageFormat::Metadata) {
+            for header in metadata_headers {
+                query.append_pair("metadataHeaders", header);
             }
         }
-
-        Ok(url)
     }
-}
 
-impl GmailCoroutine for GmailMessageGet {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailMessage>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("message retrieved");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(url)
 }

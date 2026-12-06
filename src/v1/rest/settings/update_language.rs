@@ -2,50 +2,36 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/updateLanguage>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::GmailLanguageSettings,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::GmailLanguageSettings,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// I/O-free coroutine updating the Gmail display language settings
 /// (`users.settings.updateLanguage`).
-pub struct GmailLanguageUpdate {
-    send: GmailSend<GmailLanguageSettings>,
-}
+///
+/// Sends the `users.settings.updateLanguage` request wrapping the given
+/// settings.
+pub async fn gmail_language_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    settings: GmailLanguageSettings,
+) -> Result<GmailLanguageSettings, GmailSendError> {
+    debug!("prepare gmail language settings update");
+    trace!("settings: {settings:?}");
 
-impl GmailLanguageUpdate {
-    /// Builds the `users.settings.updateLanguage` request wrapping the given
-    /// settings.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        settings: GmailLanguageSettings,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail language settings update");
-        trace!("settings: {settings:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "language"])?;
+    let request = gmail_request_json(auth, "PUT", url, &settings)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "language"])?;
-        let send = GmailSend::put_json(auth, url, &settings)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("language settings updated");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailLanguageUpdate {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailLanguageSettings>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("language settings updated");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

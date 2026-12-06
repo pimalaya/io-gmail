@@ -4,17 +4,14 @@
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::threads::GmailThread,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::threads::GmailThread,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 #[derive(Debug, Serialize)]
@@ -25,51 +22,40 @@ struct GmailThreadModifyRequest<'a> {
 }
 
 /// Gmail REST thread label modification, wrapping the updated `GmailThread`.
-pub struct GmailThreadModify {
-    send: GmailSend<GmailThread>,
-}
+///
+/// Sends the `users.threads.modify` request from the given label ids.
+///
+/// Fails with [`GmailSendError::InvalidRequest`] when both label id
+/// lists are empty.
+pub async fn gmail_thread_modify<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    add_label_ids: &[String],
+    remove_label_ids: &[String],
+) -> Result<GmailThread, GmailSendError> {
+    debug!("prepare gmail thread modification");
+    trace!("add_label_ids: {add_label_ids:?}");
+    trace!("remove_label_ids: {remove_label_ids:?}");
 
-impl GmailThreadModify {
-    /// Builds the `users.threads.modify` request from the given label ids.
-    ///
-    /// Fails with [`GmailSendError::InvalidRequest`] when both label id
-    /// lists are empty.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        add_label_ids: &[String],
-        remove_label_ids: &[String],
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail thread modification");
-        trace!("add_label_ids: {add_label_ids:?}");
-        trace!("remove_label_ids: {remove_label_ids:?}");
-
-        if add_label_ids.is_empty() && remove_label_ids.is_empty() {
-            return Err(GmailSendError::InvalidRequest(String::from(
-                "Modify requires at least one label update",
-            )));
-        }
-
-        let url = gmail_api_url(&["users", user_id, "threads", id, "modify"])?;
-        let body = GmailThreadModifyRequest {
-            add_label_ids,
-            remove_label_ids,
-        };
-        let send = GmailSend::post_json(auth, url, &body)?;
-
-        Ok(Self { send })
+    if add_label_ids.is_empty() && remove_label_ids.is_empty() {
+        return Err(GmailSendError::InvalidRequest(String::from(
+            "Modify requires at least one label update",
+        )));
     }
-}
 
-impl GmailCoroutine for GmailThreadModify {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailThread>, GmailSendError>;
+    let url = gmail_api_url(&["users", user_id, "threads", id, "modify"])?;
+    let body = GmailThreadModifyRequest {
+        add_label_ids,
+        remove_label_ids,
+    };
+    let request = gmail_request_json(auth, "POST", url, &body)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("thread modified");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    let out = gmail_send(io, request).await?;
+
+    debug!("thread modified");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

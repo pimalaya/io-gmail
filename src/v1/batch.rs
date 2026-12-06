@@ -5,9 +5,9 @@
 //! `application/http` part per inner call, each tagged with a
 //! `Content-ID`; the answer is another `multipart/mixed` document whose
 //! parts carry each inner HTTP response, tagged `response-<id>`, in no
-//! guaranteed order. [`GmailBatch`] writes the former and parses the
-//! latter back into one [`GmailBatchResponse`] per inner call, in the
-//! order of the requests.
+//! guaranteed order. [`gmail_batch`] writes the former, sends it with one
+//! `HttpSend`, and parses the latter back into one [`GmailBatchResponse`]
+//! per inner call, in the order of the requests.
 //!
 //! A batch saves round trips, not quota: Google bills every inner call
 //! its own units, and answers each one on its own. Some may succeed
@@ -32,22 +32,13 @@
 //! answers into read, gone and to retry:
 //!
 //! ```rust,no_run
-//! use std::io::{Read, Write};
-//!
-//! use io_gmail::{
-//!     coroutine::*,
-//!     v1::{
-//!         batch::{GmailBatch, GmailBatchRequest},
-//!         rest::messages::{GmailMessage, GmailMessageFormat},
-//!     },
+//! use io_gmail::v1::{
+//!     batch::GmailBatchRequest,
+//!     client::{GmailClient, GmailClientStd},
+//!     rest::messages::{GmailMessage, GmailMessageFormat},
 //! };
-//! use io_http::rfc6750::bearer::HttpAuthBearer;
 //!
-//! # fn stream() -> std::net::TcpStream { unimplemented!() }
-//! // A stream connected to www.googleapis.com:443, TLS included.
-//! let mut stream = stream();
-//!
-//! let auth = HttpAuthBearer::new("token");
+//! let mut client = GmailClientStd::new("token", Default::default());
 //! let ids = ["18c2f0a1b2c3d4e5", "18c2f0a1b2c3d4e6"];
 //! let requests = ids
 //!     .iter()
@@ -59,35 +50,21 @@
 //!     .collect::<Result<Vec<_>, _>>()
 //!     .unwrap();
 //!
-//! let mut coroutine = GmailBatch::<GmailMessage>::new(&auth, &requests).unwrap();
-//! let mut arg: Option<&[u8]> = None;
-//! let mut buf = [0u8; 8192];
+//! let responses = client.batch::<GmailMessage>(&requests).unwrap();
 //!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         GmailCoroutineState::Complete(Ok(out)) => break out,
-//!         GmailCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!         GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         GmailCoroutineState::Yielded(GmailYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!     }
-//! };
-//!
-//! for response in out.response {
+//! for response in responses {
 //!     match response.result {
 //!         Ok(message) => println!("{}: {:?}", response.id, message.label_ids),
 //!         Err(err) if err.is_not_found() => println!("{}: gone", response.id),
-//!         Err(err) if err.is_retryable() => println!("{}: retry alone", response.id),
+//!         Err(err) if err.is_retryable() => {
+//!             println!("{}: retry alone", response.id)
+//!         }
 //!         Err(err) => println!("{}: {err}", response.id),
 //!     }
 //! }
 //! ```
 
-use core::{iter, marker::PhantomData, time::Duration};
+use core::{iter, time::Duration};
 
 use alloc::{
     format,
@@ -95,32 +72,27 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc6750::bearer::HttpAuthBearer,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::Http11Send,
+    coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer, rfc9110::request::HttpRequest,
 };
 use log::{debug, trace};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use url::{Position, Url};
 
-use crate::{
-    coroutine::*,
-    v1::{
-        rest::messages::{
-            GmailMessageFormat,
-            delete::GmailMessageDelete,
-            get::GmailMessageGet,
-            modify::{GmailMessageModify, GmailMessageModifyRequest},
-            trash::GmailMessageTrash,
-            untrash::GmailMessageUntrash,
-        },
-        send::{GmailApiError, GmailSendError, GmailSendOutput, gmail_authorization, parse_delay},
+use crate::v1::{
+    rest::messages::{
+        GmailMessageFormat,
+        delete::gmail_message_delete_url,
+        get::gmail_message_get_url,
+        modify::{GmailMessageModifyRequest, gmail_message_modify_url},
+        trash::gmail_message_trash_url,
+        untrash::gmail_message_untrash_url,
+    },
+    send::{
+        GmailApiError, GmailSendError, GmailUrlLog, gmail_authorization, gmail_exchange,
+        parse_delay,
     },
 };
 
@@ -182,7 +154,7 @@ impl GmailBatchRequest {
     }
 
     /// Builds a `users.messages.get` call, the batched form of
-    /// [`GmailMessageGet`].
+    /// `gmail_message_get`.
     ///
     /// `metadata_headers` filters the returned headers, and only
     /// applies when the format is [`GmailMessageFormat::Metadata`].
@@ -193,12 +165,12 @@ impl GmailBatchRequest {
         format: GmailMessageFormat,
         metadata_headers: &[&str],
     ) -> Result<Self, GmailSendError> {
-        let url = GmailMessageGet::url(user_id, message_id, format, metadata_headers)?;
+        let url = gmail_message_get_url(user_id, message_id, format, metadata_headers)?;
         Ok(Self::get(id, &url))
     }
 
     /// Builds a `users.messages.modify` call, the batched form of
-    /// [`GmailMessageModify`].
+    /// `gmail_message_modify`.
     ///
     /// Fails with [`GmailSendError::InvalidRequest`] when both label
     /// lists are empty.
@@ -209,7 +181,7 @@ impl GmailBatchRequest {
         add_label_ids: &[String],
         remove_label_ids: &[String],
     ) -> Result<Self, GmailSendError> {
-        let url = GmailMessageModify::url(user_id, message_id)?;
+        let url = gmail_message_modify_url(user_id, message_id)?;
         let body = GmailMessageModifyRequest::new(add_label_ids, remove_label_ids)?;
         let body = serde_json::to_vec(&body).map_err(GmailSendError::SerializeRequest)?;
 
@@ -221,13 +193,13 @@ impl GmailBatchRequest {
     }
 
     /// Builds a `users.messages.trash` call, the batched form of
-    /// [`GmailMessageTrash`].
+    /// `gmail_message_trash`.
     pub fn message_trash(
         id: impl ToString,
         user_id: &str,
         message_id: &str,
     ) -> Result<Self, GmailSendError> {
-        let url = GmailMessageTrash::url(user_id, message_id)?;
+        let url = gmail_message_trash_url(user_id, message_id)?;
 
         Ok(Self {
             method: String::from("POST"),
@@ -236,13 +208,13 @@ impl GmailBatchRequest {
     }
 
     /// Builds a `users.messages.untrash` call, the batched form of
-    /// [`GmailMessageUntrash`].
+    /// `gmail_message_untrash`.
     pub fn message_untrash(
         id: impl ToString,
         user_id: &str,
         message_id: &str,
     ) -> Result<Self, GmailSendError> {
-        let url = GmailMessageUntrash::url(user_id, message_id)?;
+        let url = gmail_message_untrash_url(user_id, message_id)?;
 
         Ok(Self {
             method: String::from("POST"),
@@ -251,13 +223,13 @@ impl GmailBatchRequest {
     }
 
     /// Builds a `users.messages.delete` call, the batched form of
-    /// [`GmailMessageDelete`].
+    /// `gmail_message_delete`.
     pub fn message_delete(
         id: impl ToString,
         user_id: &str,
         message_id: &str,
     ) -> Result<Self, GmailSendError> {
-        let url = GmailMessageDelete::url(user_id, message_id)?;
+        let url = gmail_message_delete_url(user_id, message_id)?;
 
         Ok(Self {
             method: String::from("DELETE"),
@@ -334,149 +306,121 @@ impl GmailBatchResponseError {
     }
 }
 
-/// I/O-free coroutine sending a Gmail batch and parsing each inner
+/// Sends `requests` to [`GMAIL_BATCH_URL`], between 1 and
+/// [`GMAIL_BATCH_MAX_REQUESTS`] with unique ids, and parses each inner
 /// answer into `T`.
 ///
 /// Every inner call shares the response type `T`; batch calls of
 /// different kinds with `serde_json::Value`. An empty 2xx answer, such
 /// as the one of `users.messages.delete`, reads as `{}`.
-pub struct GmailBatch<T> {
-    ids: Vec<String>,
-    send: Http11Send,
-    _phantom: PhantomData<T>,
+///
+/// An invalid batch fails with [`GmailSendError::InvalidRequest`] before
+/// anything is asked.
+pub async fn gmail_batch<V, T>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    requests: &[GmailBatchRequest],
+) -> Result<Vec<GmailBatchResponse<T>>, GmailSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    let url = Url::parse(GMAIL_BATCH_URL)?;
+    gmail_batch_with_url(io, auth, url, requests).await
 }
 
-impl<T: DeserializeOwned> GmailBatch<T> {
-    /// Sends `requests` to [`GMAIL_BATCH_URL`], between 1 and
-    /// [`GMAIL_BATCH_MAX_REQUESTS`] with unique ids.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        requests: &[GmailBatchRequest],
-    ) -> Result<Self, GmailSendError> {
-        Self::with_url(auth, Url::parse(GMAIL_BATCH_URL)?, requests)
-    }
+/// Same as [`gmail_batch`], against another batch endpoint URL.
+///
+/// Google documents [`GMAIL_BATCH_URL`]; this lets a caller target the
+/// same path on another host, or a test server.
+pub async fn gmail_batch_with_url<V, T>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    url: Url,
+    requests: &[GmailBatchRequest],
+) -> Result<Vec<GmailBatchResponse<T>>, GmailSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    debug!("prepare gmail batch");
+    trace!("url: {}", GmailUrlLog(&url));
+    trace!("requests: {requests:?}");
 
-    /// Same as [`Self::new`], against another batch endpoint URL.
-    ///
-    /// Google documents [`GMAIL_BATCH_URL`]; this lets a caller target
-    /// the same path on another host, or a test server.
-    pub fn with_url(
-        auth: &HttpAuthBearer,
-        url: Url,
-        requests: &[GmailBatchRequest],
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail batch");
-        trace!("url: {url}");
-        trace!("requests: {requests:?}");
+    let request = gmail_batch_request(auth, url, requests)?;
+    let response = gmail_exchange(io, request).await?;
 
-        validate(requests)?;
+    let Some(boundary) = response.header("content-type").and_then(multipart_boundary) else {
+        return Err(invalid_response(
+            "Gmail batch answer is not multipart/mixed",
+        ));
+    };
 
-        let mut body = Vec::new();
+    let ids: Vec<&str> = requests.iter().map(|request| request.id.as_str()).collect();
+    let responses = parse_responses(&ids, &response.body, boundary);
 
-        for request in requests {
-            body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
-            body.extend_from_slice(b"Content-Type: application/http\r\n");
-            body.extend_from_slice(format!("Content-ID: <{}>\r\n\r\n", request.id).as_bytes());
-            body.extend_from_slice(
-                format!("{} {} HTTP/1.1\r\n", request.method, request.path).as_bytes(),
-            );
+    debug!("batch sent");
+    trace!(
+        "out: {:?}",
+        responses
+            .iter()
+            .map(|response| (&response.id, response.status))
+            .collect::<Vec<_>>()
+    );
 
-            if request.body.is_some() {
-                body.extend_from_slice(b"Content-Type: application/json\r\n");
-            }
-
-            // A bodiless POST without a length gets a 411 from Google,
-            // so every write carries one, 0 when bodiless, as io-http
-            // sends a single call.
-            if request.method != "GET" {
-                let len = request.body.as_ref().map_or(0, Vec::len);
-                body.extend_from_slice(format!("Content-Length: {len}\r\n").as_bytes());
-            }
-
-            body.extend_from_slice(b"\r\n");
-            body.extend_from_slice(request.body.as_deref().unwrap_or_default());
-            body.extend_from_slice(b"\r\n");
-        }
-
-        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
-
-        let host = url.host_str().unwrap_or("localhost").to_string();
-        let authorization = gmail_authorization(auth)?;
-        let content_type = format!("multipart/mixed; boundary={BOUNDARY}");
-
-        let mut request = HttpRequest::get(url)
-            .header("Host", host)
-            .header("Authorization", authorization)
-            .header("Content-Type", content_type)
-            .body(body);
-
-        request.method = "POST".into();
-
-        let ids = requests.iter().map(|request| request.id.clone()).collect();
-
-        Ok(Self {
-            ids,
-            send: Http11Send::new(request),
-            _phantom: PhantomData,
-        })
-    }
+    Ok(responses)
 }
 
-impl<T: DeserializeOwned> GmailCoroutine for GmailBatch<T> {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<Vec<GmailBatchResponse<T>>>, GmailSendError>;
+/// The outer request of a batch: the `multipart/mixed` body holding one
+/// `application/http` part per call, posted to `url` with the token.
+///
+/// Each call but a `GET` carries its `Content-Length`, 0 when bodiless, as
+/// io-http writes a single call: Google answers a bodiless `POST` without
+/// one with a 411.
+fn gmail_batch_request(
+    auth: &HttpAuthBearer,
+    url: Url,
+    requests: &[GmailBatchRequest],
+) -> Result<HttpRequest, GmailSendError> {
+    validate(requests)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let HttpSendOutput {
-            response,
-            keep_alive,
-            ..
-        } = match self.send.resume(arg) {
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                return GmailCoroutineState::Yielded(GmailYield::WantsRead);
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                return GmailCoroutineState::Yielded(GmailYield::WantsWrite(bytes));
-            }
-            HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                return GmailCoroutineState::Complete(Err(GmailSendError::UnexpectedRedirect));
-            }
-            HttpCoroutineState::Complete(Err(err)) => {
-                return GmailCoroutineState::Complete(Err(err.into()));
-            }
-            HttpCoroutineState::Complete(Ok(out)) => out,
-        };
+    let mut body = Vec::new();
 
-        if !response.status.is_success() {
-            let mut err = GmailApiError::parse(*response.status, &response.body);
-            let delay = response.header("retry-after").and_then(parse_delay);
-
-            err.retry_after = delay.or(err.retry_after);
-
-            return GmailCoroutineState::Complete(Err(GmailSendError::Api(err)));
-        }
-
-        let Some(boundary) = response.header("content-type").and_then(multipart_boundary) else {
-            let err = invalid_response("Gmail batch answer is not multipart/mixed");
-            return GmailCoroutineState::Complete(Err(err));
-        };
-
-        let responses = parse_responses(&self.ids, &response.body, boundary);
-
-        debug!("batch sent");
-        trace!(
-            "out: {:?}",
-            responses
-                .iter()
-                .map(|response| (&response.id, response.status))
-                .collect::<Vec<_>>()
+    for request in requests {
+        body.extend_from_slice(format!("--{BOUNDARY}\r\n").as_bytes());
+        body.extend_from_slice(b"Content-Type: application/http\r\n");
+        body.extend_from_slice(format!("Content-ID: <{}>\r\n\r\n", request.id).as_bytes());
+        body.extend_from_slice(
+            format!("{} {} HTTP/1.1\r\n", request.method, request.path).as_bytes(),
         );
 
-        GmailCoroutineState::Complete(Ok(GmailSendOutput {
-            response: responses,
-            keep_alive,
-        }))
+        if request.body.is_some() {
+            body.extend_from_slice(b"Content-Type: application/json\r\n");
+        }
+
+        if request.method != "GET" {
+            let len = request.body.as_ref().map_or(0, Vec::len);
+            body.extend_from_slice(format!("Content-Length: {len}\r\n").as_bytes());
+        }
+
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(request.body.as_deref().unwrap_or_default());
+        body.extend_from_slice(b"\r\n");
     }
+
+    body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+
+    let authorization = gmail_authorization(auth)?;
+    let content_type = format!("multipart/mixed; boundary={BOUNDARY}");
+
+    let mut request = HttpRequest::get(url)
+        .header("Authorization", authorization)
+        .header("Content-Type", content_type)
+        .body(body);
+
+    request.method = "POST".into();
+
+    Ok(request)
 }
 
 /// The inner HTTP response of an answered part.
@@ -585,9 +529,12 @@ fn multipart_boundary(content_type: &str) -> Option<&str> {
 /// answering in the order of `ids`.
 ///
 /// Reading stops once every id has its answer, or after
-/// [`MAX_PARTS_PER_REQUEST`] parts per id.
+/// [`MAX_PARTS_PER_REQUEST`] parts per id. A 2xx answer whose body is
+/// empty or blank reads as `{}`, as [`gmail_send`] reads one.
+///
+/// [`gmail_send`]: crate::v1::send::gmail_send
 fn parse_responses<T: DeserializeOwned>(
-    ids: &[String],
+    ids: &[&str],
     body: &[u8],
     boundary: &str,
 ) -> Vec<GmailBatchResponse<T>> {
@@ -613,7 +560,7 @@ fn parse_responses<T: DeserializeOwned>(
             .strip_prefix(RESPONSE_ID_PREFIX)
             .unwrap_or(content_id);
 
-        let Some(i) = ids.iter().position(|id| id == content_id) else {
+        let Some(i) = ids.iter().position(|id| *id == content_id) else {
             trace!("skip batch part for unknown Content-ID {content_id:?}");
             continue;
         };
@@ -641,7 +588,7 @@ fn parse_responses<T: DeserializeOwned>(
         .map(|(id, answer)| {
             let Some(answer) = answer else {
                 return GmailBatchResponse {
-                    id: id.clone(),
+                    id: id.to_string(),
                     status: None,
                     result: Err(GmailBatchResponseError::Missing),
                 };
@@ -654,8 +601,6 @@ fn parse_responses<T: DeserializeOwned>(
             } = answer;
 
             let result = if (200..300).contains(&status) {
-                // NOTE: same normalisation as `GmailSend`: an empty 2xx
-                // body reads as `{}`.
                 let body = if body.iter().all(u8::is_ascii_whitespace) {
                     b"{}".as_slice()
                 } else {
@@ -670,7 +615,7 @@ fn parse_responses<T: DeserializeOwned>(
             };
 
             GmailBatchResponse {
-                id: id.clone(),
+                id: id.to_string(),
                 status: Some(status),
                 result,
             }

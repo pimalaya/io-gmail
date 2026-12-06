@@ -2,47 +2,33 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/delete>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
 /// I/O-free coroutine deleting a delegate from a Gmail account
 /// (`users.settings.delegates.delete`).
-pub struct GmailDelegateDelete {
-    send: GmailSend<GmailNoResponse>,
-}
+///
+/// Sends the `users.settings.delegates.delete` request for the given
+/// delegate email.
+pub async fn gmail_delegate_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    delegate_email: &str,
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail delegate deletion");
+    trace!("delegate_email: {delegate_email:?}");
 
-impl GmailDelegateDelete {
-    /// Builds the `users.settings.delegates.delete` request for the given
-    /// delegate email.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        delegate_email: &str,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail delegate deletion");
-        trace!("delegate_email: {delegate_email:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "delegates", delegate_email])?;
+    let request = gmail_request(auth, "DELETE", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "delegates", delegate_email])?;
-        let send = GmailSend::delete(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("delegate deleted");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailDelegateDelete {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("delegate deleted");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

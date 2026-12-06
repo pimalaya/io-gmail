@@ -2,57 +2,43 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/get>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        query::to_field_pairs,
-        rest::{drafts::GmailDraft, messages::GmailMessageFormat},
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    query::to_field_pairs,
+    rest::{drafts::GmailDraft, messages::GmailMessageFormat},
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Gmail REST draft retrieval, wrapping a `GmailDraft` response.
-pub struct GmailDraftGet {
-    send: GmailSend<GmailDraft>,
-}
+///
+/// Sends the `users.drafts.get` request for the given draft id
+/// and message format.
+pub async fn gmail_draft_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+    format: GmailMessageFormat,
+) -> Result<GmailDraft, GmailSendError> {
+    debug!("prepare gmail draft retrieval");
+    trace!("id: {id:?}");
 
-impl GmailDraftGet {
-    /// Builds the `users.drafts.get` request for the given draft id
-    /// and message format.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        id: &str,
-        format: GmailMessageFormat,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail draft retrieval");
-        trace!("id: {id:?}");
+    let mut url = gmail_api_url(&["users", user_id, "drafts", id])?;
 
-        let mut url = gmail_api_url(&["users", user_id, "drafts", id])?;
-
-        {
-            let mut query = url.query_pairs_mut();
-            query.extend_pairs(to_field_pairs("format", &format)?);
-        }
-
-        let send = GmailSend::get(auth, url)?;
-
-        Ok(Self { send })
+    {
+        let mut query = url.query_pairs_mut();
+        query.extend_pairs(to_field_pairs("format", &format)?);
     }
-}
 
-impl GmailCoroutine for GmailDraftGet {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailDraft>, GmailSendError>;
+    let request = gmail_request(auth, "GET", url)?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("draft retrieved");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    let out = gmail_send(io, request).await?;
+
+    debug!("draft retrieved");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

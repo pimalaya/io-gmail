@@ -9,13 +9,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use io_gmail::{
-    coroutine::*,
-    v1::rest::messages::{GmailMessageFormat, get::GmailMessageGet},
-};
+use io_gmail::v1::rest::messages::{GmailMessageFormat, get::gmail_message_get};
 use io_http::rfc6750::bearer::HttpAuthBearer;
 
-use common::json_response;
+use common::{IO, json, json_response, layered, script};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -44,54 +41,59 @@ static ALLOCATOR: Counting = Counting;
 /// Size of a read of the std client, and of a TLS record.
 const READ_LEN: usize = 16 * 1024;
 
+/// Size of the raw message read.
+const RAW_LEN: usize = 4 * 1024 * 1024;
+
+/// The bound on the peak: the body beside the message parsed from it,
+/// plus the read buffer and the small allocations around them.
+const MAX_PEAK: usize = RAW_LEN * 2 + 64 * 1024;
+
+/// The bound on the peak over a response already held whole: the message
+/// parsed from its body, plus the small allocations around it, so that a
+/// second copy of the body fails it.
+const MAX_PEAK_HANDED: usize = RAW_LEN + 64 * 1024;
+
+/// Read by io-http's layer by reads of 16 KiB as a stream gives them, and
+/// handed whole by a host answering `HttpSend` itself, a raw message of
+/// 4 MiB peaks under twice its size: handed whole, the response already
+/// held, it adds no more than the message parsed from it.
 #[test]
 fn reads_a_raw_message_within_twice_its_size() {
-    const RAW_LEN: usize = 4 * 1024 * 1024;
-
     let body = format!(r#"{{"id":"m1","raw":"{}"}}"#, "A".repeat(RAW_LEN));
-    let response = json_response("HTTP/1.1 200 OK", &body);
-    drop(body);
-
     let auth = HttpAuthBearer::new("fake-token");
 
-    // NOTE: read by read as a stream gives it, then in one piece.
-    for read_len in [READ_LEN, response.len()] {
-        let mut coroutine =
-            GmailMessageGet::new(&auth, "me", "m1", GmailMessageFormat::Raw, &[]).unwrap();
+    let response = json_response("HTTP/1.1 200 OK", &body);
+    let reads: Vec<&[u8]> = response.chunks(READ_LEN).collect();
 
-        let before = LIVE.load(Ordering::Relaxed);
-        PEAK.store(before, Ordering::Relaxed);
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
 
-        let ret = read(&mut coroutine, &response, read_len);
-        let peak = PEAK.load(Ordering::Relaxed) - before;
+    let coroutine = gmail_message_get(IO, &auth, "me", "m1", GmailMessageFormat::Raw, &[]);
+    let (message, _) = layered(coroutine, &reads);
+    let peak = PEAK.load(Ordering::Relaxed) - before;
 
-        assert_eq!(ret.unwrap().response.raw.unwrap().len(), RAW_LEN);
+    assert_eq!(message.unwrap().raw.unwrap().len(), RAW_LEN);
+    assert!(
+        peak < MAX_PEAK,
+        "peak of {peak} bytes for a raw message of {RAW_LEN} read by {READ_LEN}"
+    );
 
-        // NOTE: twice is the body beside the message parsed from it.
-        assert!(
-            peak < RAW_LEN * 2 + 64 * 1024,
-            "peak of {peak} bytes for a raw message of {RAW_LEN} read by {read_len}"
-        );
-    }
-}
+    drop(reads);
+    drop(response);
 
-/// Runs the coroutine to completion, feeding it the response by reads
-/// of `read_len` bytes at most.
-fn read<C: GmailCoroutine<Yield = GmailYield>>(
-    coroutine: &mut C,
-    response: &[u8],
-    read_len: usize,
-) -> C::Return {
-    let mut reads = response.chunks(read_len);
-    let mut arg: Option<&[u8]> = None;
+    let response = json(200, &body);
+    drop(body);
 
-    loop {
-        match coroutine.resume(arg.take()) {
-            GmailCoroutineState::Complete(ret) => return ret,
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                arg = Some(reads.next().unwrap_or(&[]));
-            }
-        }
-    }
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+
+    let coroutine = gmail_message_get(IO, &auth, "me", "m1", GmailMessageFormat::Raw, &[]);
+    let run = script(coroutine, vec![response]);
+    let peak = PEAK.load(Ordering::Relaxed) - before;
+
+    assert_eq!(run.output.unwrap().raw.unwrap().len(), RAW_LEN);
+    assert!(
+        peak < MAX_PEAK_HANDED,
+        "peak of {peak} bytes over the response for a raw message of {RAW_LEN} handed whole"
+    );
 }

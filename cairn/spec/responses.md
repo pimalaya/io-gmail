@@ -9,17 +9,17 @@ status: current
 How the coroutines read what the server answers: the 2xx bodies and the errors.
 
 ### Requirement: A value the crate does not know does not fail the response
-Every enum read from a response (`GmailLabelType`, `GmailLabelListVisibility`, `GmailMessageListVisibility`, `GmailDisposition`, `GmailExpungeBehavior`, `GmailPopAccessWindow`, `GmailVerificationStatus`, `GmailSecurityMode`, `GmailFilterSizeComparison`) SHALL read a value outside its known ones as its `Unknown` variant. `Unknown` SHALL NOT be written back: serializing it fails, so a request built from a resource holding it fails with `GmailSendError::SerializeRequest` before anything is sent. An enum only written (a query parameter, a request field) stays closed.
+Every enum read from a response (`GmailLabelType`, `GmailLabelListVisibility`, `GmailMessageListVisibility`, `GmailDisposition`, `GmailExpungeBehavior`, `GmailPopAccessWindow`, `GmailVerificationStatus`, `GmailSecurityMode`, `GmailFilterSizeComparison`) SHALL read a value outside its known ones as its `Unknown` variant. `Unknown` SHALL NOT be written back: serializing it fails, so a coroutine given a resource holding it fails with `GmailSendError::SerializeRequest` before any request is asked. An enum only written (a query parameter, a request field) stays closed.
 
 #### Scenario: A label of a new type
 - GIVEN a `users.labels.list` answer holding a label whose `type` is `shared`
-- WHEN `GmailLabelsList` reads it
+- WHEN `gmail_labels_list` reads it
 - THEN the listing succeeds and the label's type is `Unknown`
 
 #### Scenario: An unknown visibility sent back
 - GIVEN a label whose list visibility is `Unknown`
-- WHEN `GmailLabelUpdate` is built from it
-- THEN it fails with `SerializeRequest`
+- WHEN `gmail_label_update` runs with it
+- THEN it fails with `SerializeRequest` and no request is asked
 
 ### Requirement: An API error carries the delay the server asked for
 `GmailApiError::retry_after` SHALL hold the `Retry-After` header of the answer when it is a number of seconds, else the `retryDelay` of a `google.rpc.RetryInfo` item of `error.details[]`, else nothing. The date form of the header is not read. In a batch, each call's error SHALL read the header of its own inner answer.
@@ -37,10 +37,18 @@ When a non-2xx body is not the JSON error envelope, the error message SHALL be m
 - WHEN the error is built
 - THEN its message is `502 Bad Gateway`
 
-### Requirement: The receive buffer is released before the body is parsed
-`GmailSend` SHALL drop the bytes buffered past the response, and the capacity that comes with them, before it parses the body, so that reading a response answered with its length never holds more than twice its body: the body beside the value parsed from it. A body answered in several chunks is outside this bound.
+### Requirement: The response is held as its body alone while it is parsed
+The read buffer is the host's. `gmail_send` SHALL keep nothing of the response but its body while it parses it, so that reading a response holds no more than its body beside the value parsed from it, plus what the host buffers; io-http's layer reserves a body answered with its length once, and moves it out of the read buffer as it reads it.
 
 #### Scenario: A raw message of 4 MiB
-- GIVEN a `users.messages.get` answer whose `raw` field holds 4 MiB, read by 16 KiB or in one piece
-- WHEN `GmailMessageGet` completes
-- THEN the peak of live bytes it allocated stays under 8 MiB and 64 KiB, where it reached 12 MiB read by 16 KiB before
+- GIVEN a `users.messages.get` answer whose `raw` field holds 4 MiB, read through io-http's layer by 16 KiB, or handed whole by a host answering `HttpSend`
+- WHEN `gmail_message_get` completes
+- THEN the peak of live bytes allocated meanwhile stays under 8 MiB and 64 KiB read by the layer, and, handed whole, under 4 MiB and 64 KiB over the response already held, so that a second copy of the body fails it
+
+### Requirement: A redirect is never followed
+A 301, 302, 303, 307 or 308 carrying a location (`HttpRedirect::from_response`) SHALL fail with `GmailSendError::UnexpectedRedirect` carrying the URL it names, whose message and whose `Debug` show it without userinfo, query or fragment. Any other non-2xx status, a 3xx without a usable location included, SHALL fail with `GmailSendError::Api`: a 300, 304, 305 or 306 reads as its status, none of them being a redirect under io-http's `HttpRedirect` rules.
+
+#### Scenario: A redirect carrying a token
+- GIVEN a server answering 302 to `https://alice:hunter2@other.example.com/gmail/?token=s3cr3t`
+- WHEN `gmail_send` reads it
+- THEN it fails with `UnexpectedRedirect` holding that URL, its message ends with `https://other.example.com/gmail/`, and neither its message nor its `Debug` holds `hunter2` or `s3cr3t`

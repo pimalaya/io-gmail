@@ -2,7 +2,8 @@
 //!
 //! `rest` mirrors the REST resource tree (`users.*`); sibling modules
 //! add coroutines beyond it: `batch`, several REST calls in one HTTP
-//! request, and `history_poll`, a poll-based mailbox watcher.
+//! request, and `history_poll`, one round of a poll-based mailbox
+//! watcher.
 
 #[cfg(feature = "client")]
 pub mod batch;

@@ -2,46 +2,34 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/trash>
 
-use alloc::vec::Vec;
-
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::threads::GmailThread,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::threads::GmailThread,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Gmail REST thread trashing, wrapping the updated `GmailThread`.
-pub struct GmailThreadTrash {
-    send: GmailSend<GmailThread>,
-}
+///
+/// Sends the `users.threads.trash` request for the given thread id.
+pub async fn gmail_thread_trash<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<GmailThread, GmailSendError> {
+    debug!("prepare gmail thread trashing");
+    trace!("id: {id:?}");
 
-impl GmailThreadTrash {
-    /// Builds the `users.threads.trash` request for the given thread id.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail thread trashing");
-        trace!("id: {id:?}");
+    let url = gmail_api_url(&["users", user_id, "threads", id, "trash"])?;
+    let request = gmail_request(auth, "POST", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "threads", id, "trash"])?;
-        let send = GmailSend::with_method(auth, "POST", url, None, Vec::new())?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("thread trashed");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailThreadTrash {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailThread>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("thread trashed");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

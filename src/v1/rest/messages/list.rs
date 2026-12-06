@@ -4,18 +4,15 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        query::{is_false, to_query_pairs},
-        rest::messages::GmailMessageId,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    query::{is_false, to_query_pairs},
+    rest::messages::GmailMessageId,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Query parameters for listing messages (`users.messages.list`).
@@ -54,38 +51,27 @@ pub struct GmailMessagesListResponse {
 }
 
 /// Gmail REST message listing, wrapping a page of message ids.
-pub struct GmailMessagesList {
-    send: GmailSend<GmailMessagesListResponse>,
-}
+///
+/// Sends the `users.messages.list` request from the given
+/// query parameters.
+pub async fn gmail_messages_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    params: &GmailMessagesListParams<'_>,
+) -> Result<GmailMessagesListResponse, GmailSendError> {
+    debug!("prepare gmail messages listing");
+    trace!("params: {params:?}");
 
-impl GmailMessagesList {
-    /// Builds the `users.messages.list` request from the given
-    /// query parameters.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        params: &GmailMessagesListParams,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail messages listing");
-        trace!("params: {params:?}");
+    let mut url = gmail_api_url(&["users", user_id, "messages"])?;
+    url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
 
-        let mut url = gmail_api_url(&["users", user_id, "messages"])?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
+    let request = gmail_request(auth, "GET", url)?;
 
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("messages listed");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailMessagesList {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailMessagesListResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("messages listed");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

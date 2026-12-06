@@ -2,50 +2,41 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/delete>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
 /// Gmail REST message permanent deletion, yielding no response body.
-pub struct GmailMessageDelete {
-    send: GmailSend<GmailNoResponse>,
+///
+/// Sends the `users.messages.delete` request for the given
+/// message id.
+pub async fn gmail_message_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    id: &str,
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail message deletion");
+    trace!("id: {id:?}");
+
+    let url = gmail_message_delete_url(user_id, id)?;
+    let request = gmail_request(auth, "DELETE", url)?;
+
+    let out = gmail_send(io, request).await?;
+
+    debug!("message deleted");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }
 
-impl GmailMessageDelete {
-    /// Builds the `users.messages.delete` request for the given
-    /// message id.
-    pub fn new(auth: &HttpAuthBearer, user_id: &str, id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail message deletion");
-        trace!("id: {id:?}");
-
-        let url = Self::url(user_id, id)?;
-        let send = GmailSend::delete(auth, url)?;
-
-        Ok(Self { send })
-    }
-
-    /// Builds the `users.messages.delete` URL, shared with the batched
-    /// form of the same call
-    /// ([`GmailBatchRequest::message_delete`](crate::v1::batch::GmailBatchRequest::message_delete)).
-    pub fn url(user_id: &str, id: &str) -> Result<Url, GmailSendError> {
-        gmail_api_url(&["users", user_id, "messages", id])
-    }
-}
-
-impl GmailCoroutine for GmailMessageDelete {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("message deleted");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+/// Builds the `users.messages.delete` URL, shared with the batched
+/// form of the same call ([`GmailBatchRequest::message_delete`][batch]).
+///
+/// [batch]: crate::v1::batch::GmailBatchRequest::message_delete
+pub fn gmail_message_delete_url(user_id: &str, id: &str) -> Result<Url, GmailSendError> {
+    gmail_api_url(&["users", user_id, "messages", id])
 }

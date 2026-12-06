@@ -13,31 +13,39 @@ Every request URL SHALL be built under `GMAIL_API_BASE` by `gmail_api_url`, whic
 
 #### Scenario: A label id carrying a query
 - GIVEN the label id `Label_1?x=1`
-- WHEN `GmailLabelGet` is built for it
-- THEN its URL ends with `/labels/Label_1%3Fx=1` and carries no query
+- WHEN `gmail_label_get` runs for it
+- THEN the URL it asks ends with `/labels/Label_1%3Fx=1` and carries no query
 
 #### Scenario: A label id of two dots
 - GIVEN the label id `..`
 - WHEN `gmail_api_url` is called with the segments `users`, `me`, `labels` and that id
-- THEN it fails with `InvalidRequest`, where the URL of the label collection was built before
+- THEN it fails with `InvalidRequest`, rather than giving the URL of the label collection
 
 #### Scenario: A label id of two dots around a tab
 - GIVEN the label id made of `.`, a tab and `.`
 - WHEN `gmail_api_url` is called with the segments `users`, `me`, `labels` and that id
-- THEN it fails with `InvalidRequest`, where the URL of the user was built before
+- THEN it fails with `InvalidRequest`, rather than giving the URL of the user
 
 ### Requirement: The token is one header value
-Every coroutine SHALL refuse a bearer token holding a control character (CR, LF, tab and DEL included) with `GmailSendError::InvalidRequest`, when it is built and before any byte is written. The error message SHALL NOT quote the token.
+Every request builder (`gmail_request`, `gmail_request_json`, `gmail_request_with`, and the batch's) SHALL refuse a bearer token holding a control character (CR, LF, tab and DEL included) with `GmailSendError::InvalidRequest`, so that every coroutine fails before any request is asked. The error message SHALL NOT quote the token. No request SHALL set `Host` by hand: the host's serialiser writes it from the URL.
 
 #### Scenario: A token read with its trailing line feed
 - GIVEN a token ending with a line feed
-- WHEN `GmailProfileGet` is built with it
-- THEN it fails with `InvalidRequest` and no request is written
+- WHEN `gmail_profile_get` runs with it
+- THEN it fails with `InvalidRequest` and no request is asked
 
 ### Requirement: Query parameters are written whole or the request is refused
-`to_query_pairs` and `to_field_pairs` SHALL fail with `GmailQueryError` on a value they cannot flatten (anything but a flat struct of scalars, options and sequences), and SHALL NOT return the pairs gathered before the failure. A coroutine SHALL return that failure as `GmailSendError::InvalidRequest` and SHALL NOT send the request without its parameters.
+`to_query_pairs` and `to_field_pairs` SHALL fail with `GmailQueryError` on a value they cannot flatten (anything but a flat struct of scalars, options and sequences), and SHALL NOT return the pairs gathered before the failure. A coroutine SHALL return that failure as `GmailSendError::InvalidRequest` and SHALL NOT ask the request without its parameters.
 
 #### Scenario: A params struct holding a nested struct
 - GIVEN a params struct with a scalar field and a nested struct field
 - WHEN `to_query_pairs` serializes it
-- THEN it fails, where it returned no pair at all before
+- THEN it fails, rather than returning no pair at all
+
+### Requirement: Every method is an async fn asking HttpSend
+Every coroutine SHALL be a plain `async fn` on io-free, named `gmail_` then its resource and method in snake case (`gmail_label_get` for `users.labels.get`), taking `Io<V>` then its arguments, and SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with io-http's layer or with an HTTP stack of its own. Every call SHALL go through one exchange, `gmail_send` (the batch through `gmail_exchange`, which `gmail_send` runs), asking one `HttpSend` with the default `NetProfile` and body bound; a coroutine failing before its request (an id refused, a body that does not serialise, a token refused, an invalid batch) SHALL ask nothing. No output SHALL carry `keep_alive`: connections are the host's.
+
+#### Scenario: A platform HTTP stack
+- GIVEN a host answering `HttpSend` with its own stack
+- WHEN `gmail_profile_get` runs
+- THEN the host receives one `GET /gmail/v1/users/me/profile` and the coroutine completes with the profile it answered, no network request asked

@@ -4,17 +4,14 @@
 
 use alloc::vec::Vec;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::labels::GmailLabel,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::labels::GmailLabel,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Response body of `users.labels.list`.
@@ -27,32 +24,24 @@ pub struct GmailLabelsListResponse {
 }
 
 /// I/O-free coroutine listing the Gmail labels (`users.labels.list`).
-pub struct GmailLabelsList {
-    send: GmailSend<GmailLabelsListResponse>,
-}
+///
+/// Sends the `users.labels.list` request for the given user id
+/// (the mailbox owner, usually `me`).
+pub async fn gmail_labels_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+) -> Result<GmailLabelsListResponse, GmailSendError> {
+    debug!("prepare gmail labels listing");
+    trace!("user_id: {user_id:?}");
 
-impl GmailLabelsList {
-    /// Builds the `users.labels.list` request for the given user id
-    /// (the mailbox owner, usually `me`).
-    pub fn new(auth: &HttpAuthBearer, user_id: &str) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail labels listing");
-        trace!("user_id: {user_id:?}");
+    let url = gmail_api_url(&["users", user_id, "labels"])?;
+    let request = gmail_request(auth, "GET", url)?;
 
-        let url = gmail_api_url(&["users", user_id, "labels"])?;
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("labels listed");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailLabelsList {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailLabelsListResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("labels listed");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

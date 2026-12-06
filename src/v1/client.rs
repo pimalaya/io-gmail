@@ -1,428 +1,871 @@
-//! Std-blocking Gmail client, gated behind the `std` feature.
+//! # Gmail client surfaces
 //!
-//! Wraps a `Read + Write` stream plus the bearer credential and runs
-//! the coroutines against `gmail.googleapis.com`.
+//! Two traits and one implementation of them. [`GmailClient`] and
+//! [`GmailClientAsync`] carry the method surface: implement `run`, which
+//! pumps a coroutine over io-http's [`Http`] vocabulary against a
+//! transport, and the accessors to the credential and the mailbox owner,
+//! and inherit every method. [`GmailClientStd`] is the opinionated
+//! blocking implementation: io-http's [`HttpClientStd`], an [`HttpLayer`]
+//! keeping one connection per origin over pimalaya-stream's [`NetHost`],
+//! so that the API (`gmail.googleapis.com`) and the batch endpoint
+//! (`www.googleapis.com`) each keep their own.
+//!
+//! The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
+//! feature unification hands it to the host. Without one, an `https`
+//! request fails at its connection.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! use io_gmail::v1::client::{GmailClient, GmailClientStd};
+//!
+//! let mut client = GmailClientStd::new("token", Default::default());
+//! let profile = client.profile_get().unwrap();
+//!
+//! println!("email address: {}", profile.email_address);
+//! ```
+//!
+//! [`NetHost`]: pimalaya_stream::net::NetHost
+//! [`HttpLayer`]: io_http::layer::HttpLayer
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use core::time::Duration;
-use core::{any::Any, fmt};
+use core::{fmt, future::Future, time::Duration};
 
 use alloc::{
+    borrow::ToOwned,
     boxed::Box,
     string::{String, ToString},
+    vec::Vec,
 };
-use std::io::{self, Read, Write};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use pimalaya_stream::{
-    proxy::Proxy,
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions},
-    tls::Tls,
+use io_free::io::Io;
+use io_http::{
+    client::{HttpClient, HttpClientError, HttpClientStd},
+    coroutine::{Http, HttpSendError},
+    rfc6750::bearer::HttpAuthBearer,
 };
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use serde::de::DeserializeOwned;
 use thiserror::Error;
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use url::Url;
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use crate::v1::send::GMAIL_API_BASE;
-use crate::{
-    coroutine::*,
-    v1::{
-        rest::{
-            labels::{
-                GmailLabel,
-                create::GmailLabelCreate,
-                delete::GmailLabelDelete,
-                get::GmailLabelGet,
-                list::{GmailLabelsList, GmailLabelsListResponse},
-                patch::GmailLabelPatch,
-                update::GmailLabelUpdate,
-            },
-            messages::{
-                GmailMessage, GmailMessageFormat, GmailMessageId,
-                delete::GmailMessageDelete,
-                get::GmailMessageGet,
-                list::{GmailMessagesList, GmailMessagesListParams, GmailMessagesListResponse},
-                modify::GmailMessageModify,
-                send::GmailMessageSend,
-                trash::GmailMessageTrash,
-                untrash::GmailMessageUntrash,
-            },
-            users::{
-                get_profile::{GmailProfile, GmailProfileGet},
-                stop::GmailStop,
-                watch::{GmailWatch, GmailWatchRequest, GmailWatchResponse},
-            },
+use crate::v1::{
+    batch::{GmailBatchRequest, GmailBatchResponse, gmail_batch},
+    history_poll::{GmailHistoryPollError, GmailHistoryPollEvent, gmail_history_poll},
+    rest::{
+        drafts::{
+            GmailDraft, create::*, delete::*, get::*, list::*, send::gmail_draft_send, update::*,
         },
-        send::{GmailNoResponse, GmailSendError, GmailSendOutput},
+        history::list::*,
+        labels::{GmailLabel, create::*, delete::*, get::*, list::*, patch::*, update::*},
+        messages::{
+            GmailInternalDateSource, GmailMessage, GmailMessageFormat, GmailMessageId,
+            GmailMessagePartBody, attachments::get::*, batch_delete::*, batch_modify::*, delete::*,
+            get::*, import::*, insert::*, list::*, modify::*, send::gmail_message_send, trash::*,
+            untrash::*,
+        },
+        settings::{
+            GmailAutoForwarding, GmailImapSettings, GmailLanguageSettings, GmailPopSettings,
+            GmailVacationSettings,
+            delegates::{GmailDelegate, create::*, delete::gmail_delegate_delete, get::*, list::*},
+            filters::{GmailFilter, create::*, delete::gmail_filter_delete, get::*, list::*},
+            forwarding_addresses::{
+                GmailForwardingAddress, create::*, delete::gmail_forwarding_address_delete, get::*,
+                list::*,
+            },
+            get_auto_forwarding::*,
+            get_imap::*,
+            get_language::*,
+            get_pop::*,
+            get_vacation::*,
+            send_as::{
+                GmailSendAs, create::*, delete::gmail_send_as_delete, get::*, list::*, patch::*,
+                update::*, verify::*,
+            },
+            update_auto_forwarding::*,
+            update_imap::*,
+            update_language::*,
+            update_pop::*,
+            update_vacation::*,
+        },
+        threads::{
+            GmailThread, delete::gmail_thread_delete, get::*, list::*, modify::*, trash::*,
+            untrash::*,
+        },
+        users::{get_profile::*, stop::*, watch::*},
     },
+    send::{GmailApiError, GmailNoResponse, GmailSendError},
 };
 
-/// Errors that can occur on the std client.
+/// The vocabulary token every client method runs with.
+pub const IO: Io<Http> = Io::new();
+
+/// How long a read of [`GmailClientStd`] waits for the server, by
+/// default: 30 s.
+pub const GMAIL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors returned by the client surfaces.
 #[derive(Debug, Error)]
-pub enum GmailClientStdError {
-    /// The Gmail exchange itself failed.
+pub enum GmailClientError {
+    /// A Gmail exchange failed.
     #[error(transparent)]
     Send(#[from] GmailSendError),
-    /// Reading from or writing to the stream failed.
+    /// A history poll round failed.
     #[error(transparent)]
-    Io(#[from] io::Error),
-    /// Opening the TCP/TLS connection failed.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
+    HistoryPoll(#[from] GmailHistoryPollError),
+    /// The implementor's own transport failed.
+    ///
+    /// [`GmailClientStd`] answers its network failures to the coroutine,
+    /// so they come back in its error; this variant is for failures
+    /// outside any coroutine, such as a JNI upcall or a runtime-specific
+    /// socket error.
     #[error(transparent)]
-    Tls(#[from] anyhow::Error),
-    /// The API base URL carries no host to connect to.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    #[error("Gmail URL `{0}` has no host")]
-    UrlMissingHost(String),
-    /// The API base URL scheme is neither http nor https.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    #[error("Gmail URL `{url}` has unsupported scheme `{scheme}` (expected `http` or `https`)")]
-    UrlUnsupportedScheme {
-        /// The offending URL.
-        url: String,
-        /// The unsupported scheme it carries.
-        scheme: String,
-    },
+    Transport(Box<dyn core::error::Error + Send + Sync>),
 }
 
-/// Optional settings for [`GmailClientStd::connect`]; every field has a
-/// default (the TLS backend default, and `me` as the mailbox owner).
+impl GmailClientError {
+    /// The Gmail exchange error this error comes from, if any, whatever
+    /// the method.
+    pub fn send_error(&self) -> Option<&GmailSendError> {
+        match self {
+            Self::Send(err) | Self::HistoryPoll(GmailHistoryPollError::Send(err)) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// The API error Gmail answered with, if any, whatever the method.
+    pub fn api(&self) -> Option<&GmailApiError> {
+        self.send_error()?.api()
+    }
+
+    /// The HTTP exchange failure this error comes from, if any, whatever
+    /// the method: the connection could not be opened
+    /// ([`HttpSendError::Connect`], no byte of the request written), was
+    /// lost or interrupted once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for a failure of Gmail's own: a status, a redirect, a
+    /// response that does not parse, an argument refused; and `None` for a
+    /// request refused before any byte of it was sent
+    /// ([`HttpSendError::is_refused`]: a URL scheme other than `http` and
+    /// `https`, a URL with no host, a head that cannot be serialised),
+    /// which fails the same way when sent again.
+    ///
+    /// It walks the source chain, so that a caller tells a network failure
+    /// from a refusal without matching every method's error.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        let mut cur: Option<&(dyn core::error::Error + 'static)> = match self {
+            Self::Transport(err) => Some(err.as_ref()),
+            err => Some(err),
+        };
+
+        while let Some(err) = cur {
+            if let Some(err) = err.downcast_ref::<HttpSendError>() {
+                return (!err.is_refused()).then_some(err);
+            }
+
+            if let Some(HttpClientError::Send(err)) = err.downcast_ref::<HttpClientError>() {
+                return (!err.is_refused()).then_some(err);
+            }
+
+            cur = err.source();
+        }
+
+        None
+    }
+}
+
+/// Emits the [`GmailClient`] and [`GmailClientAsync`] method surfaces
+/// from a single list of delegations.
+///
+/// Both traits carry the same one-line bodies, differing only in whether
+/// they hand back a value or a future. Writing them twice is how two
+/// implementations of one thing drift apart, so the list is written once
+/// and expanded twice.
+///
+/// The invocation opens with `|auth, user_id|`, the names its coroutine
+/// expressions give the credential and the mailbox owner: each generated
+/// body clones them out of the client first (see
+/// [`GmailClient::context`]), so that the coroutine borrows nothing of
+/// the client `run` takes mutably.
+macro_rules! gmail_client_methods {
+    (
+        |$a:ident, $u:ident|
+        $(
+            $(#[$meta:meta])*
+            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty {
+                $coroutine:expr
+            }
+        )*
+    ) => {
+        /// Blocking Gmail method surface: implement [`run`], the
+        /// credential and mailbox owner accessors, and inherit every
+        /// method.
+        ///
+        /// [`GmailClientStd`] implements it over pimalaya-stream's
+        /// `NetHost`; a caller whose transport is its own (an application
+        /// host, a platform HTTP stack, a JNI upcall bridge, an in-memory
+        /// test double) implements the same few methods, answering
+        /// `HttpSend`, and gets the rest.
+        ///
+        /// [`run`] takes any future, as io-free pumps them: a coroutine of
+        /// another vocabulary, or a future that is no coroutine at all,
+        /// compiles and panics at its first resume. The methods below run
+        /// over [`Http`].
+        ///
+        /// The trait is not dyn-compatible, because [`run`] is generic.
+        ///
+        /// [`run`]: Self::run
+        pub trait GmailClient {
+            /// Runs a coroutine over [`Http`] to completion, answering its
+            /// requests against the transport.
+            fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+            where
+                F: Future<Output = Result<T, E>>,
+                GmailClientError: From<E>;
+
+            /// The bearer credential every request carries.
+            fn auth(&self) -> &HttpAuthBearer;
+
+            /// The owner of the mailbox the requests target (usually
+            /// `me`).
+            fn user_id(&self) -> &str;
+
+            /// A copy of the credential and of the mailbox owner, for a
+            /// coroutine to borrow while [`Self::run`] borrows the client.
+            fn context(&self) -> (HttpAuthBearer, String) {
+                (self.auth().clone(), self.user_id().to_owned())
+            }
+
+            /// Sends `requests` in one batch ([`gmail_batch`]), each answer
+            /// parsed into `T`.
+            fn batch<T: DeserializeOwned>(
+                &mut self,
+                requests: &[GmailBatchRequest],
+            ) -> Result<Vec<GmailBatchResponse<T>>, GmailClientError> {
+                let auth = self.auth().clone();
+                self.run(gmail_batch(IO, &auth, requests))
+            }
+
+            /// Runs one history poll round over `mailbox`
+            /// ([`gmail_history_poll`]): the current cursor without
+            /// `history_id`, else the changes since it. The caller runs the
+            /// next round from the cursor it gives,
+            /// `GMAIL_HISTORY_POLL_INTERVAL` of [`history_poll`] later.
+            ///
+            /// [`history_poll`]: crate::v1::history_poll
+            fn history_poll(
+                &mut self,
+                mailbox: &str,
+                history_id: Option<&str>,
+            ) -> Result<GmailHistoryPollEvent, GmailClientError> {
+                let (auth, user_id) = self.context();
+                self.run(gmail_history_poll(IO, &auth, &user_id, mailbox, history_id))
+            }
+
+            $(
+                $(#[$meta])*
+                fn $name(&mut self, $($arg: $ty),*) -> Result<$out, GmailClientError> {
+                    let (auth, user_id) = self.context();
+                    self.run(async move {
+                        let $a = &auth;
+                        let $u = user_id.as_str();
+                        $coroutine.await
+                    })
+                }
+            )*
+        }
+
+        /// Async Gmail method surface, the [`GmailClient`] twin for callers
+        /// whose transport is a future.
+        ///
+        /// The coroutines know nothing of the runtime: [`run`] answers their
+        /// requests with the transport's own futures between two resumes.
+        /// The `Send` bounds keep every method spawnable: a plain `async fn`
+        /// in a trait cannot promise that the future it returns is `Send`,
+        /// so the return types are spelled out as `impl Future<..> + Send`,
+        /// with `Send` as a supertrait so `&mut Self` carries through, as
+        /// io-http's `HttpClientAsync`. [`GmailClient`] carries no such
+        /// bound: a blocking call returns a value, and requiring `Send`
+        /// there would exclude a client built on a thread-affine handle.
+        ///
+        /// [`run`]: Self::run
+        pub trait GmailClientAsync: Send {
+            /// Runs a coroutine over [`Http`] to completion, answering its
+            /// requests against the transport.
+            fn run<F, T, E>(
+                &mut self,
+                coroutine: F,
+            ) -> impl Future<Output = Result<T, GmailClientError>> + Send
+            where
+                F: Future<Output = Result<T, E>> + Send,
+                T: Send,
+                E: Send,
+                GmailClientError: From<E>;
+
+            /// The bearer credential every request carries.
+            fn auth(&self) -> &HttpAuthBearer;
+
+            /// The owner of the mailbox the requests target (usually
+            /// `me`).
+            fn user_id(&self) -> &str;
+
+            /// A copy of the credential and of the mailbox owner, for a
+            /// coroutine to borrow while [`Self::run`] borrows the client.
+            fn context(&self) -> (HttpAuthBearer, String) {
+                (self.auth().clone(), self.user_id().to_owned())
+            }
+
+            /// Sends `requests` in one batch ([`gmail_batch`]), each answer
+            /// parsed into `T`.
+            fn batch<T: DeserializeOwned + Send>(
+                &mut self,
+                requests: &[GmailBatchRequest],
+            ) -> impl Future<Output = Result<Vec<GmailBatchResponse<T>>, GmailClientError>> + Send
+            {
+                let auth = self.auth().clone();
+
+                async move {
+                    let coroutine = async move { gmail_batch(IO, &auth, requests).await };
+                    self.run(coroutine).await
+                }
+            }
+
+            /// Runs one history poll round over `mailbox`
+            /// ([`gmail_history_poll`]).
+            fn history_poll(
+                &mut self,
+                mailbox: &str,
+                history_id: Option<&str>,
+            ) -> impl Future<Output = Result<GmailHistoryPollEvent, GmailClientError>> + Send {
+                let (auth, user_id) = self.context();
+
+                async move {
+                    let coroutine = async move {
+                        gmail_history_poll(IO, &auth, &user_id, mailbox, history_id).await
+                    };
+                    self.run(coroutine).await
+                }
+            }
+
+            $(
+                $(#[$meta])*
+                fn $name(
+                    &mut self,
+                    $($arg: $ty),*
+                ) -> impl Future<Output = Result<$out, GmailClientError>> + Send {
+                    let (auth, user_id) = self.context();
+
+                    async move {
+                        let coroutine = async move {
+                            let $a = &auth;
+                            let $u = user_id.as_str();
+                            $coroutine.await
+                        };
+
+                        self.run(coroutine).await
+                    }
+                }
+            )*
+        }
+    };
+}
+
+gmail_client_methods! {
+    |auth, user_id|
+
+    /// Gets the profile of the mailbox (`users.getProfile`,
+    /// [`gmail_profile_get`]).
+    fn profile_get() -> GmailProfile {
+        gmail_profile_get(IO, auth, user_id)
+    }
+
+    /// Sets up Pub/Sub push notifications (`users.watch`,
+    /// [`gmail_watch`]).
+    fn watch(request: &GmailWatchRequest) -> GmailWatchResponse {
+        gmail_watch(IO, auth, user_id, request)
+    }
+
+    /// Stops Pub/Sub push notifications (`users.stop`, [`gmail_stop`]).
+    fn stop() -> GmailNoResponse {
+        gmail_stop(IO, auth, user_id)
+    }
+
+    /// Lists the history records (`users.history.list`,
+    /// [`gmail_history_list`]).
+    fn history_list(params: &GmailHistoryListParams<'_>) -> GmailHistoryListResponse {
+        gmail_history_list(IO, auth, user_id, params)
+    }
+
+    /// Lists the labels (`users.labels.list`, [`gmail_labels_list`]).
+    fn labels_list() -> GmailLabelsListResponse {
+        gmail_labels_list(IO, auth, user_id)
+    }
+
+    /// Gets a label (`users.labels.get`, [`gmail_label_get`]).
+    fn label_get(id: &str) -> GmailLabel {
+        gmail_label_get(IO, auth, user_id, id)
+    }
+
+    /// Creates a label (`users.labels.create`, [`gmail_label_create`]).
+    fn label_create(label: &GmailLabel) -> GmailLabel {
+        gmail_label_create(IO, auth, user_id, label)
+    }
+
+    /// Updates a label (`users.labels.update`, [`gmail_label_update`]).
+    fn label_update(label: &GmailLabel) -> GmailLabel {
+        gmail_label_update(IO, auth, user_id, label)
+    }
+
+    /// Patches a label (`users.labels.patch`, [`gmail_label_patch`]).
+    fn label_patch(label: &GmailLabel) -> GmailLabel {
+        gmail_label_patch(IO, auth, user_id, label)
+    }
+
+    /// Deletes a label (`users.labels.delete`, [`gmail_label_delete`]).
+    fn label_delete(id: &str) -> GmailNoResponse {
+        gmail_label_delete(IO, auth, user_id, id)
+    }
+
+    /// Lists message ids (`users.messages.list`,
+    /// [`gmail_messages_list`]).
+    fn messages_list(params: &GmailMessagesListParams<'_>) -> GmailMessagesListResponse {
+        gmail_messages_list(IO, auth, user_id, params)
+    }
+
+    /// Gets a message (`users.messages.get`, [`gmail_message_get`]).
+    fn message_get(
+        id: &str,
+        format: GmailMessageFormat,
+        metadata_headers: &[&str],
+    ) -> GmailMessage {
+        gmail_message_get(IO, auth, user_id, id, format, metadata_headers)
+    }
+
+    /// Sends a message (`users.messages.send`, [`gmail_message_send`]).
+    fn message_send(message: &GmailMessage) -> GmailMessageId {
+        gmail_message_send(IO, auth, user_id, message)
+    }
+
+    /// Inserts a message (`users.messages.insert`,
+    /// [`gmail_message_insert`]).
+    fn message_insert(
+        message: &GmailMessage,
+        internal_date_source: Option<GmailInternalDateSource>,
+        deleted: bool,
+    ) -> GmailMessage {
+        gmail_message_insert(IO, auth, user_id, message, internal_date_source, deleted)
+    }
+
+    /// Imports a message (`users.messages.import`,
+    /// [`gmail_message_import`]).
+    fn message_import(message: &GmailMessage, params: GmailMessageImportParams) -> GmailMessage {
+        gmail_message_import(IO, auth, user_id, message, params)
+    }
+
+    /// Adds and removes labels on a message (`users.messages.modify`,
+    /// [`gmail_message_modify`]).
+    fn message_modify(
+        id: &str,
+        add_label_ids: &[String],
+        remove_label_ids: &[String],
+    ) -> GmailMessage {
+        gmail_message_modify(IO, auth, user_id, id, add_label_ids, remove_label_ids)
+    }
+
+    /// Moves a message to the trash (`users.messages.trash`,
+    /// [`gmail_message_trash`]).
+    fn message_trash(id: &str) -> GmailMessage {
+        gmail_message_trash(IO, auth, user_id, id)
+    }
+
+    /// Restores a message from the trash (`users.messages.untrash`,
+    /// [`gmail_message_untrash`]).
+    fn message_untrash(id: &str) -> GmailMessage {
+        gmail_message_untrash(IO, auth, user_id, id)
+    }
+
+    /// Permanently deletes a message (`users.messages.delete`,
+    /// [`gmail_message_delete`]).
+    fn message_delete(id: &str) -> GmailNoResponse {
+        gmail_message_delete(IO, auth, user_id, id)
+    }
+
+    /// Permanently deletes messages (`users.messages.batchDelete`,
+    /// [`gmail_messages_batch_delete`]).
+    fn messages_batch_delete(ids: &[String]) -> GmailNoResponse {
+        gmail_messages_batch_delete(IO, auth, user_id, ids)
+    }
+
+    /// Adds and removes labels on messages (`users.messages.batchModify`,
+    /// [`gmail_messages_batch_modify`]).
+    fn messages_batch_modify(
+        ids: &[String],
+        add_label_ids: &[String],
+        remove_label_ids: &[String],
+    ) -> GmailNoResponse {
+        gmail_messages_batch_modify(IO, auth, user_id, ids, add_label_ids, remove_label_ids)
+    }
+
+    /// Gets an attachment (`users.messages.attachments.get`,
+    /// [`gmail_attachment_get`]).
+    fn attachment_get(message_id: &str, id: &str) -> GmailMessagePartBody {
+        gmail_attachment_get(IO, auth, user_id, message_id, id)
+    }
+
+    /// Lists the threads (`users.threads.list`, [`gmail_threads_list`]).
+    fn threads_list(params: &GmailThreadsListParams<'_>) -> GmailThreadsListResponse {
+        gmail_threads_list(IO, auth, user_id, params)
+    }
+
+    /// Gets a thread (`users.threads.get`, [`gmail_thread_get`]).
+    fn thread_get(
+        id: &str,
+        format: GmailMessageFormat,
+        metadata_headers: &[&str],
+    ) -> GmailThread {
+        gmail_thread_get(IO, auth, user_id, id, format, metadata_headers)
+    }
+
+    /// Adds and removes labels on a thread (`users.threads.modify`,
+    /// [`gmail_thread_modify`]).
+    fn thread_modify(
+        id: &str,
+        add_label_ids: &[String],
+        remove_label_ids: &[String],
+    ) -> GmailThread {
+        gmail_thread_modify(IO, auth, user_id, id, add_label_ids, remove_label_ids)
+    }
+
+    /// Moves a thread to the trash (`users.threads.trash`,
+    /// [`gmail_thread_trash`]).
+    fn thread_trash(id: &str) -> GmailThread {
+        gmail_thread_trash(IO, auth, user_id, id)
+    }
+
+    /// Restores a thread from the trash (`users.threads.untrash`,
+    /// [`gmail_thread_untrash`]).
+    fn thread_untrash(id: &str) -> GmailThread {
+        gmail_thread_untrash(IO, auth, user_id, id)
+    }
+
+    /// Permanently deletes a thread (`users.threads.delete`,
+    /// [`gmail_thread_delete`]).
+    fn thread_delete(id: &str) -> GmailNoResponse {
+        gmail_thread_delete(IO, auth, user_id, id)
+    }
+
+    /// Lists the drafts (`users.drafts.list`, [`gmail_drafts_list`]).
+    fn drafts_list(params: &GmailDraftsListParams<'_>) -> GmailDraftsListResponse {
+        gmail_drafts_list(IO, auth, user_id, params)
+    }
+
+    /// Gets a draft (`users.drafts.get`, [`gmail_draft_get`]).
+    fn draft_get(id: &str, format: GmailMessageFormat) -> GmailDraft {
+        gmail_draft_get(IO, auth, user_id, id, format)
+    }
+
+    /// Creates a draft (`users.drafts.create`, [`gmail_draft_create`]).
+    fn draft_create(draft: &GmailDraft) -> GmailDraft {
+        gmail_draft_create(IO, auth, user_id, draft)
+    }
+
+    /// Replaces a draft (`users.drafts.update`, [`gmail_draft_update`]).
+    fn draft_update(draft: &GmailDraft) -> GmailDraft {
+        gmail_draft_update(IO, auth, user_id, draft)
+    }
+
+    /// Sends a draft (`users.drafts.send`, [`gmail_draft_send`]).
+    fn draft_send(draft: &GmailDraft) -> GmailMessageId {
+        gmail_draft_send(IO, auth, user_id, draft)
+    }
+
+    /// Deletes a draft (`users.drafts.delete`, [`gmail_draft_delete`]).
+    fn draft_delete(id: &str) -> GmailNoResponse {
+        gmail_draft_delete(IO, auth, user_id, id)
+    }
+
+    /// Gets the IMAP settings (`users.settings.getImap`,
+    /// [`gmail_imap_get`]).
+    fn imap_get() -> GmailImapSettings {
+        gmail_imap_get(IO, auth, user_id)
+    }
+
+    /// Updates the IMAP settings (`users.settings.updateImap`,
+    /// [`gmail_imap_update`]).
+    fn imap_update(settings: GmailImapSettings) -> GmailImapSettings {
+        gmail_imap_update(IO, auth, user_id, settings)
+    }
+
+    /// Gets the POP settings (`users.settings.getPop`,
+    /// [`gmail_pop_get`]).
+    fn pop_get() -> GmailPopSettings {
+        gmail_pop_get(IO, auth, user_id)
+    }
+
+    /// Updates the POP settings (`users.settings.updatePop`,
+    /// [`gmail_pop_update`]).
+    fn pop_update(settings: GmailPopSettings) -> GmailPopSettings {
+        gmail_pop_update(IO, auth, user_id, settings)
+    }
+
+    /// Gets the language settings (`users.settings.getLanguage`,
+    /// [`gmail_language_get`]).
+    fn language_get() -> GmailLanguageSettings {
+        gmail_language_get(IO, auth, user_id)
+    }
+
+    /// Updates the language settings (`users.settings.updateLanguage`,
+    /// [`gmail_language_update`]).
+    fn language_update(settings: GmailLanguageSettings) -> GmailLanguageSettings {
+        gmail_language_update(IO, auth, user_id, settings)
+    }
+
+    /// Gets the vacation responder settings
+    /// (`users.settings.getVacation`, [`gmail_vacation_get`]).
+    fn vacation_get() -> GmailVacationSettings {
+        gmail_vacation_get(IO, auth, user_id)
+    }
+
+    /// Updates the vacation responder settings
+    /// (`users.settings.updateVacation`, [`gmail_vacation_update`]).
+    fn vacation_update(settings: GmailVacationSettings) -> GmailVacationSettings {
+        gmail_vacation_update(IO, auth, user_id, settings)
+    }
+
+    /// Gets the auto-forwarding settings
+    /// (`users.settings.getAutoForwarding`, [`gmail_auto_forwarding_get`]).
+    fn auto_forwarding_get() -> GmailAutoForwarding {
+        gmail_auto_forwarding_get(IO, auth, user_id)
+    }
+
+    /// Updates the auto-forwarding settings
+    /// (`users.settings.updateAutoForwarding`,
+    /// [`gmail_auto_forwarding_update`]).
+    fn auto_forwarding_update(settings: GmailAutoForwarding) -> GmailAutoForwarding {
+        gmail_auto_forwarding_update(IO, auth, user_id, settings)
+    }
+
+    /// Lists the filters (`users.settings.filters.list`,
+    /// [`gmail_filters_list`]).
+    fn filters_list() -> GmailFiltersListResponse {
+        gmail_filters_list(IO, auth, user_id)
+    }
+
+    /// Gets a filter (`users.settings.filters.get`, [`gmail_filter_get`]).
+    fn filter_get(id: &str) -> GmailFilter {
+        gmail_filter_get(IO, auth, user_id, id)
+    }
+
+    /// Creates a filter (`users.settings.filters.create`,
+    /// [`gmail_filter_create`]).
+    fn filter_create(filter: &GmailFilter) -> GmailFilter {
+        gmail_filter_create(IO, auth, user_id, filter)
+    }
+
+    /// Deletes a filter (`users.settings.filters.delete`,
+    /// [`gmail_filter_delete`]).
+    fn filter_delete(id: &str) -> GmailNoResponse {
+        gmail_filter_delete(IO, auth, user_id, id)
+    }
+
+    /// Lists the delegates (`users.settings.delegates.list`,
+    /// [`gmail_delegates_list`]).
+    fn delegates_list() -> GmailDelegatesListResponse {
+        gmail_delegates_list(IO, auth, user_id)
+    }
+
+    /// Gets a delegate (`users.settings.delegates.get`,
+    /// [`gmail_delegate_get`]).
+    fn delegate_get(delegate_email: &str) -> GmailDelegate {
+        gmail_delegate_get(IO, auth, user_id, delegate_email)
+    }
+
+    /// Adds a delegate (`users.settings.delegates.create`,
+    /// [`gmail_delegate_create`]).
+    fn delegate_create(delegate: &GmailDelegate) -> GmailDelegate {
+        gmail_delegate_create(IO, auth, user_id, delegate)
+    }
+
+    /// Removes a delegate (`users.settings.delegates.delete`,
+    /// [`gmail_delegate_delete`]).
+    fn delegate_delete(delegate_email: &str) -> GmailNoResponse {
+        gmail_delegate_delete(IO, auth, user_id, delegate_email)
+    }
+
+    /// Lists the forwarding addresses
+    /// (`users.settings.forwardingAddresses.list`,
+    /// [`gmail_forwarding_addresses_list`]).
+    fn forwarding_addresses_list() -> GmailForwardingAddressesListResponse {
+        gmail_forwarding_addresses_list(IO, auth, user_id)
+    }
+
+    /// Gets a forwarding address
+    /// (`users.settings.forwardingAddresses.get`,
+    /// [`gmail_forwarding_address_get`]).
+    fn forwarding_address_get(forwarding_email: &str) -> GmailForwardingAddress {
+        gmail_forwarding_address_get(IO, auth, user_id, forwarding_email)
+    }
+
+    /// Creates a forwarding address
+    /// (`users.settings.forwardingAddresses.create`,
+    /// [`gmail_forwarding_address_create`]).
+    fn forwarding_address_create(address: &GmailForwardingAddress) -> GmailForwardingAddress {
+        gmail_forwarding_address_create(IO, auth, user_id, address)
+    }
+
+    /// Deletes a forwarding address
+    /// (`users.settings.forwardingAddresses.delete`,
+    /// [`gmail_forwarding_address_delete`]).
+    fn forwarding_address_delete(forwarding_email: &str) -> GmailNoResponse {
+        gmail_forwarding_address_delete(IO, auth, user_id, forwarding_email)
+    }
+
+    /// Lists the send-as aliases (`users.settings.sendAs.list`,
+    /// [`gmail_send_as_list`]).
+    fn send_as_list() -> GmailSendAsListResponse {
+        gmail_send_as_list(IO, auth, user_id)
+    }
+
+    /// Gets a send-as alias (`users.settings.sendAs.get`,
+    /// [`gmail_send_as_get`]).
+    fn send_as_get(send_as_email: &str) -> GmailSendAs {
+        gmail_send_as_get(IO, auth, user_id, send_as_email)
+    }
+
+    /// Creates a send-as alias (`users.settings.sendAs.create`,
+    /// [`gmail_send_as_create`]).
+    fn send_as_create(send_as: &GmailSendAs) -> GmailSendAs {
+        gmail_send_as_create(IO, auth, user_id, send_as)
+    }
+
+    /// Updates a send-as alias (`users.settings.sendAs.update`,
+    /// [`gmail_send_as_update`]).
+    fn send_as_update(send_as_email: &str, send_as: &GmailSendAs) -> GmailSendAs {
+        gmail_send_as_update(IO, auth, user_id, send_as_email, send_as)
+    }
+
+    /// Patches a send-as alias (`users.settings.sendAs.patch`,
+    /// [`gmail_send_as_patch`]).
+    fn send_as_patch(send_as_email: &str, send_as: &GmailSendAs) -> GmailSendAs {
+        gmail_send_as_patch(IO, auth, user_id, send_as_email, send_as)
+    }
+
+    /// Deletes a send-as alias (`users.settings.sendAs.delete`,
+    /// [`gmail_send_as_delete`]).
+    fn send_as_delete(send_as_email: &str) -> GmailNoResponse {
+        gmail_send_as_delete(IO, auth, user_id, send_as_email)
+    }
+
+    /// Sends a verification email for a send-as alias
+    /// (`users.settings.sendAs.verify`, [`gmail_send_as_verify`]).
+    fn send_as_verify(send_as_email: &str) -> GmailNoResponse {
+        gmail_send_as_verify(IO, auth, user_id, send_as_email)
+    }
+}
+
+/// Optional settings for [`GmailClientStd`].
+///
+/// The default uses the TLS backend default, resolves the proxy from the
+/// environment, targets the mailbox `me` and waits [`GMAIL_READ_TIMEOUT`]
+/// for a read.
+#[derive(Clone, Debug)]
 pub struct GmailClientStdConnectOptions {
-    /// TLS backend configuration.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
+    /// How `https` connections are secured. ALPN comes from
+    /// `tls.rustls.alpn` (see [`GmailClientStd::default_alpn`]); an empty
+    /// vec skips ALPN.
     pub tls: Tls,
-    /// How the connection reaches the API: [`Proxy::System`] resolves it
+    /// How the connections reach the API: [`Proxy::System`] resolves it
     /// from the environment, [`Proxy::None`] connects directly.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
     pub proxy: Proxy,
     /// Owner of the mailbox the requests target (`me` by default).
     pub user_id: String,
+    /// How long a read waits for the server, `None` waiting for ever. It
+    /// bounds the connect, the TLS handshake and each write too.
+    pub read_timeout: Option<Duration>,
 }
 
 impl Default for GmailClientStdConnectOptions {
     fn default() -> Self {
         Self {
-            #[cfg(any(
-                feature = "rustls-aws",
-                feature = "rustls-ring",
-                feature = "native-tls"
-            ))]
             tls: Tls::default(),
-            #[cfg(any(
-                feature = "rustls-aws",
-                feature = "rustls-ring",
-                feature = "native-tls"
-            ))]
             proxy: Proxy::default(),
             user_id: String::from("me"),
+            read_timeout: Some(GMAIL_READ_TIMEOUT),
         }
     }
 }
 
-const READ_BUFFER_SIZE: usize = 16 * 1024;
-
-/// Standard, blocking Gmail client.
+/// Std-blocking Gmail client: io-http's [`HttpClientStd`], keeping one
+/// connection per origin, plus the credential and the mailbox owner.
 ///
-/// Owns the stream, the bearer credential and the mailbox owner; each
-/// convenience method builds the matching coroutine and runs it to
-/// completion. Coroutines without a convenience method go through
-/// [`GmailClientStd::run`].
+/// Nothing is sent until the first method runs: the connections open as
+/// the requests need them.
 pub struct GmailClientStd {
-    /// The underlying TCP or TLS stream.
-    pub stream: Box<dyn GmailStream>,
-    /// The OAuth 2.0 bearer credential added to every request.
+    http: HttpClientStd,
+    /// The OAuth 2.0 bearer credential added to every request, to
+    /// replace before it expires.
     pub auth: HttpAuthBearer,
     /// Owner of the mailbox the requests target (usually `me`).
     pub user_id: String,
 }
 
-impl GmailClientStd {
-    /// Builds a client over an already-connected stream.
-    pub fn new<S: Read + Write + Send + 'static>(
-        stream: S,
-        token: impl ToString,
-        options: GmailClientStdConnectOptions,
-    ) -> Self {
-        Self {
-            stream: Box::new(stream),
-            auth: HttpAuthBearer::new(token.to_string()),
-            user_id: options.user_id,
+impl GmailClient for GmailClientStd {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GmailClientError: From<E>,
+    {
+        let coroutine = async { Ok::<_, HttpClientError>(coroutine.await) };
+
+        match self.http.run(coroutine) {
+            Ok(output) => Ok(output?),
+            Err(err) => Err(GmailClientError::Transport(Box::new(err))),
         }
     }
 
-    /// Opens a TCP/TLS connection to `gmail.googleapis.com` and builds
-    /// the client around it.
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    pub fn connect(
-        token: impl ToString,
-        options: GmailClientStdConnectOptions,
-    ) -> Result<Self, GmailClientStdError> {
+    fn auth(&self) -> &HttpAuthBearer {
+        &self.auth
+    }
+
+    fn user_id(&self) -> &str {
+        &self.user_id
+    }
+}
+
+impl GmailClientStd {
+    /// Builds a client sending the bearer `token` with every request, its
+    /// connections opened with the TLS and the proxy of `opts` as the
+    /// requests need them.
+    pub fn new(token: impl ToString, opts: GmailClientStdConnectOptions) -> Self {
         let GmailClientStdConnectOptions {
             tls,
             proxy,
             user_id,
-        } = options;
+            read_timeout,
+        } = opts;
 
-        let url = Url::parse(GMAIL_API_BASE).expect("Gmail API base URL is valid");
-        let host = url
-            .host_str()
-            .ok_or_else(|| GmailClientStdError::UrlMissingHost(url.to_string()))?;
+        let alpn = tls.rustls.alpn.clone();
+        let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
+        http.layer().alpn = alpn;
+        http.read_timeout = read_timeout;
 
-        let stream = match url.scheme() {
-            "http" => {
-                let port = url.port().unwrap_or(80);
-                let opts = TcpConnectOptions {
-                    proxy,
-                    ..Default::default()
-                };
-
-                Stream::connect_tcp(host, port, opts)?
-            }
-            "https" => {
-                let port = url.port().unwrap_or(443);
-                let opts = TlsConnectOptions {
-                    tls: tls.clone(),
-                    proxy,
-                    ..Default::default()
-                };
-
-                Stream::connect_tls(host, port, opts)?
-            }
-            scheme => {
-                return Err(GmailClientStdError::UrlUnsupportedScheme {
-                    url: url.to_string(),
-                    scheme: scheme.to_string(),
-                });
-            }
-        };
-
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-
-        Ok(Self {
-            stream: Box::new(stream),
+        Self {
+            http,
             auth: HttpAuthBearer::new(token.to_string()),
             user_id,
-        })
-    }
-
-    /// Replaces the underlying stream, e.g. after reconnecting.
-    pub fn set_stream<S: Read + Write + Send + 'static>(&mut self, stream: S) {
-        self.stream = Box::new(stream);
-    }
-
-    /// Runs the given coroutine to completion against the stream,
-    /// reading on `WantsRead` and writing on `WantsWrite`.
-    pub fn run<C, T>(&mut self, mut coroutine: C) -> Result<GmailSendOutput<T>, GmailClientStdError>
-    where
-        C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-    {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                GmailCoroutineState::Complete(Ok(out)) => return Ok(out),
-                GmailCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                    let n = self.stream.read(&mut buf)?;
-                    arg = Some(&buf[..n]);
-                }
-                GmailCoroutineState::Yielded(GmailYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    arg = None;
-                }
-            }
         }
     }
 
-    /// Gets the profile of the mailbox (`users.getProfile`).
-    pub fn profile_get(&mut self) -> Result<GmailSendOutput<GmailProfile>, GmailClientStdError> {
-        let coroutine = GmailProfileGet::new(&self.auth, &self.user_id)?;
-        self.run(coroutine)
+    /// Default ALPN list for Gmail TLS handshakes: `["http/1.1"]`.
+    pub fn default_alpn() -> Vec<String> {
+        HttpClientStd::default_alpn()
     }
 
-    /// Sets up Pub/Sub push notifications (`users.watch`).
-    pub fn watch(
-        &mut self,
-        request: &GmailWatchRequest,
-    ) -> Result<GmailSendOutput<GmailWatchResponse>, GmailClientStdError> {
-        let coroutine = GmailWatch::new(&self.auth, &self.user_id, request)?;
-        self.run(coroutine)
-    }
-
-    /// Stops Pub/Sub push notifications (`users.stop`).
-    pub fn stop(&mut self) -> Result<GmailSendOutput<GmailNoResponse>, GmailClientStdError> {
-        let coroutine = GmailStop::new(&self.auth, &self.user_id)?;
-        self.run(coroutine)
-    }
-
-    /// Lists the labels of the mailbox (`users.labels.list`).
-    pub fn labels_list(
-        &mut self,
-    ) -> Result<GmailSendOutput<GmailLabelsListResponse>, GmailClientStdError> {
-        let coroutine = GmailLabelsList::new(&self.auth, &self.user_id)?;
-        self.run(coroutine)
-    }
-
-    /// Gets a label by id (`users.labels.get`).
-    pub fn label_get(
-        &mut self,
-        id: &str,
-    ) -> Result<GmailSendOutput<GmailLabel>, GmailClientStdError> {
-        let coroutine = GmailLabelGet::new(&self.auth, &self.user_id, id)?;
-        self.run(coroutine)
-    }
-
-    /// Creates the given label (`users.labels.create`).
-    pub fn label_create(
-        &mut self,
-        label: &GmailLabel,
-    ) -> Result<GmailSendOutput<GmailLabel>, GmailClientStdError> {
-        let coroutine = GmailLabelCreate::new(&self.auth, &self.user_id, label)?;
-        self.run(coroutine)
-    }
-
-    /// Updates the given label in place (`users.labels.update`).
-    pub fn label_update(
-        &mut self,
-        label: &GmailLabel,
-    ) -> Result<GmailSendOutput<GmailLabel>, GmailClientStdError> {
-        let coroutine = GmailLabelUpdate::new(&self.auth, &self.user_id, label)?;
-        self.run(coroutine)
-    }
-
-    /// Patches the given label (`users.labels.patch`).
-    pub fn label_patch(
-        &mut self,
-        label: &GmailLabel,
-    ) -> Result<GmailSendOutput<GmailLabel>, GmailClientStdError> {
-        let coroutine = GmailLabelPatch::new(&self.auth, &self.user_id, label)?;
-        self.run(coroutine)
-    }
-
-    /// Deletes a label by id (`users.labels.delete`).
-    pub fn label_delete(
-        &mut self,
-        id: &str,
-    ) -> Result<GmailSendOutput<GmailNoResponse>, GmailClientStdError> {
-        let coroutine = GmailLabelDelete::new(&self.auth, &self.user_id, id)?;
-        self.run(coroutine)
-    }
-
-    /// Lists message ids matching the params (`users.messages.list`).
-    pub fn messages_list(
-        &mut self,
-        params: &GmailMessagesListParams,
-    ) -> Result<GmailSendOutput<GmailMessagesListResponse>, GmailClientStdError> {
-        let coroutine = GmailMessagesList::new(&self.auth, &self.user_id, params)?;
-        self.run(coroutine)
-    }
-
-    /// Gets a message by id (`users.messages.get`).
-    pub fn message_get(
-        &mut self,
-        id: &str,
-        format: GmailMessageFormat,
-        metadata_headers: &[&str],
-    ) -> Result<GmailSendOutput<GmailMessage>, GmailClientStdError> {
-        let coroutine =
-            GmailMessageGet::new(&self.auth, &self.user_id, id, format, metadata_headers)?;
-        self.run(coroutine)
-    }
-
-    /// Sends the given message (`users.messages.send`).
-    pub fn message_send(
-        &mut self,
-        message: &GmailMessage,
-    ) -> Result<GmailSendOutput<GmailMessageId>, GmailClientStdError> {
-        let coroutine = GmailMessageSend::new(&self.auth, &self.user_id, message)?;
-        self.run(coroutine)
-    }
-
-    /// Adds and removes labels on a message (`users.messages.modify`).
-    pub fn message_modify(
-        &mut self,
-        id: &str,
-        add_label_ids: &[String],
-        remove_label_ids: &[String],
-    ) -> Result<GmailSendOutput<GmailMessage>, GmailClientStdError> {
-        let coroutine = GmailMessageModify::new(
-            &self.auth,
-            &self.user_id,
-            id,
-            add_label_ids,
-            remove_label_ids,
-        )?;
-        self.run(coroutine)
-    }
-
-    /// Moves a message to the trash (`users.messages.trash`).
-    pub fn message_trash(
-        &mut self,
-        id: &str,
-    ) -> Result<GmailSendOutput<GmailMessage>, GmailClientStdError> {
-        let coroutine = GmailMessageTrash::new(&self.auth, &self.user_id, id)?;
-        self.run(coroutine)
-    }
-
-    /// Restores a message from the trash (`users.messages.untrash`).
-    pub fn message_untrash(
-        &mut self,
-        id: &str,
-    ) -> Result<GmailSendOutput<GmailMessage>, GmailClientStdError> {
-        let coroutine = GmailMessageUntrash::new(&self.auth, &self.user_id, id)?;
-        self.run(coroutine)
-    }
-
-    /// Permanently deletes a message (`users.messages.delete`).
-    pub fn message_delete(
-        &mut self,
-        id: &str,
-    ) -> Result<GmailSendOutput<GmailNoResponse>, GmailClientStdError> {
-        let coroutine = GmailMessageDelete::new(&self.auth, &self.user_id, id)?;
-        self.run(coroutine)
+    /// The HTTP client answering the requests: its layer (ALPN, head
+    /// limit, probe) and its read timeout are the Gmail client's.
+    pub fn http(&mut self) -> &mut HttpClientStd {
+        &mut self.http
     }
 }
 
@@ -435,15 +878,178 @@ impl fmt::Debug for GmailClientStd {
     }
 }
 
-/// Boxable client stream: `Read + Write + Send` plus `Any` so callers
-/// can downcast back to the concrete stream type.
-pub trait GmailStream: Read + Write + Send + Any {
-    /// Returns the stream as a mutable `Any` for downcasting.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, mem};
 
-impl<T: Read + Write + Send + Any> GmailStream for T {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+    use alloc::{borrow::ToOwned, boxed::Box, string::String, vec, vec::Vec};
+
+    use io_free::net::NetError;
+    use io_http::{
+        client::HttpClientError,
+        coroutine::{HttpOutput, HttpSendError},
+        rfc6750::bearer::HttpAuthBearer,
+        rfc9112::send::Http11SendError,
+    };
+
+    use crate::{
+        script::*,
+        v1::{
+            batch::GmailBatchRequest,
+            client::{GmailClient, GmailClientAsync, GmailClientError},
+            history_poll::GmailHistoryPollError,
+            rest::messages::GmailMessageFormat,
+            send::GmailSendError,
+        },
+    };
+
+    /// A client answering each request with the next canned reply, and
+    /// keeping the request lines it was asked.
+    struct Scripted {
+        replies: Vec<HttpOutput<'static>>,
+        lines: Vec<String>,
+        auth: HttpAuthBearer,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<HttpOutput<'static>>) -> Self {
+            Self {
+                replies,
+                lines: Vec::new(),
+                auth: HttpAuthBearer::new("fake-token"),
+            }
+        }
+    }
+
+    impl GmailClient for Scripted {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+        where
+            F: Future<Output = Result<T, E>>,
+            GmailClientError: From<E>,
+        {
+            let run = script(coroutine, mem::take(&mut self.replies));
+
+            for request in run.requests() {
+                let wire = request.to_http_11_vec().unwrap();
+                let wire = String::from_utf8(wire).unwrap();
+                self.lines.extend(wire.lines().next().map(str::to_owned));
+            }
+
+            Ok(run.output?)
+        }
+
+        fn auth(&self) -> &HttpAuthBearer {
+            &self.auth
+        }
+
+        fn user_id(&self) -> &str {
+            "me"
+        }
+    }
+
+    /// A method addresses the mailbox owner of the client.
+    #[test]
+    fn a_method_runs_over_the_implementor() {
+        let mut client = Scripted::new(vec![ok(br#"{"id":"m1"}"#)]);
+        let message = client.message_get("m1", GmailMessageFormat::Minimal, &[]);
+
+        assert_eq!(message.unwrap().id, "m1");
+        assert_eq!(
+            client.lines,
+            ["GET /gmail/v1/users/me/messages/m1?format=MINIMAL HTTP/1.1"]
+        );
+    }
+
+    /// An async client whose transport is never reached.
+    struct Detached {
+        auth: HttpAuthBearer,
+    }
+
+    impl GmailClientAsync for Detached {
+        async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+        where
+            F: Future<Output = Result<T, E>> + Send,
+            T: Send,
+            E: Send,
+            GmailClientError: From<E>,
+        {
+            drop(coroutine);
+            let err = GmailSendError::InvalidRequest("detached".into());
+            Err(GmailClientError::Send(err))
+        }
+
+        fn auth(&self) -> &HttpAuthBearer {
+            &self.auth
+        }
+
+        fn user_id(&self) -> &str {
+            "me"
+        }
+    }
+
+    fn assert_send<T: Send>(_: T) {}
+
+    /// The futures of the async twin move onto a spawned task.
+    #[test]
+    fn async_methods_are_send() {
+        let mut client = Detached {
+            auth: HttpAuthBearer::new("fake-token"),
+        };
+        let requests: [GmailBatchRequest; 0] = [];
+
+        assert_send(client.profile_get());
+        assert_send(client.messages_list(&Default::default()));
+        assert_send(client.message_get("m1", GmailMessageFormat::Raw, &["Subject"]));
+        assert_send(client.batch::<serde_json::Value>(&requests));
+        assert_send(client.history_poll("INBOX", Some("100")));
+    }
+
+    /// The same network failure reads the same whatever the method, and a
+    /// failure of Gmail's own reads as none.
+    #[test]
+    fn http_send_error_tells_the_network_from_a_refusal() {
+        let connect = fail(HttpSendError::Connect(NetError::TimedOut));
+        let mut client = Scripted::new(vec![connect]);
+        let err = client.labels_list().unwrap_err();
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+            "{err:?}"
+        );
+
+        let lost = fail(HttpSendError::Net(NetError::Eof));
+        let mut client = Scripted::new(vec![lost]);
+        let err = client.history_poll("INBOX", Some("100")).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                GmailClientError::HistoryPoll(GmailHistoryPollError::Send(_))
+            ),
+            "{err:?}"
+        );
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+            "{err:?}"
+        );
+
+        let cut = fail(HttpSendError::Send(Http11SendError::Eof));
+        let mut client = Scripted::new(vec![cut]);
+        let requests = [GmailBatchRequest::message_delete("d1", "me", "m1").unwrap()];
+        let err = client.batch::<serde_json::Value>(&requests).unwrap_err();
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
+            "{err:?}"
+        );
+
+        let mut client = Scripted::new(vec![send(403, b"")]);
+        let err = client.labels_list().unwrap_err();
+        assert!(err.http_send_error().is_none(), "{err:?}");
+        assert_eq!(err.api().map(|err| err.status), Some(403));
+
+        let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
+        let err = GmailClientError::Transport(Box::new(transport));
+        assert!(matches!(
+            err.http_send_error(),
+            Some(HttpSendError::Net(NetError::Interrupted))
+        ));
     }
 }

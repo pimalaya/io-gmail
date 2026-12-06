@@ -4,18 +4,15 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        query::{is_false, to_query_pairs},
-        rest::threads::GmailThreadSummary,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    query::{is_false, to_query_pairs},
+    rest::threads::GmailThreadSummary,
+    send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 
 /// Query parameters for listing threads (`users.threads.list`).
@@ -51,38 +48,27 @@ pub struct GmailThreadsListResponse {
 }
 
 /// Gmail REST thread listing, wrapping a page of thread summaries.
-pub struct GmailThreadsList {
-    send: GmailSend<GmailThreadsListResponse>,
-}
+///
+/// Sends the `users.threads.list` request from the given query
+/// parameters; `user_id` is the mailbox owner (usually `me`).
+pub async fn gmail_threads_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    params: &GmailThreadsListParams<'_>,
+) -> Result<GmailThreadsListResponse, GmailSendError> {
+    debug!("prepare gmail threads listing");
+    trace!("params: {params:?}");
 
-impl GmailThreadsList {
-    /// Builds the `users.threads.list` request from the given query
-    /// parameters; `user_id` is the mailbox owner (usually `me`).
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        params: &GmailThreadsListParams,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail threads listing");
-        trace!("params: {params:?}");
+    let mut url = gmail_api_url(&["users", user_id, "threads"])?;
+    url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
 
-        let mut url = gmail_api_url(&["users", user_id, "threads"])?;
-        url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
+    let request = gmail_request(auth, "GET", url)?;
 
-        let send = GmailSend::get(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("threads listed");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailThreadsList {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailThreadsListResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("threads listed");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

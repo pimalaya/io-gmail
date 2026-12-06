@@ -3,14 +3,22 @@
 //! Coverage-guided fuzz target for the batch answer parser. The oracle:
 //! whatever multipart body a server sends, under whatever boundary, the
 //! batch coroutine answers every call exactly once, in the order of the
-//! calls, never panics and never asks for a read after EOF.
+//! calls, never panics and asks nothing past its one exchange.
+
+use std::pin::pin;
 
 use arbitrary::Arbitrary;
-use io_gmail::{
-    coroutine::*,
-    v1::batch::{GmailBatch, GmailBatchRequest, GmailBatchResponseError},
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    pump::{Pump, PumpState},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_gmail::v1::batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch};
+use io_http::{
+    coroutine::{Http, HttpOutput, HttpYield},
+    rfc6750::bearer::HttpAuthBearer,
+    rfc9110::{response::HttpResponse, status::HttpStatusCode},
+};
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 
@@ -72,34 +80,38 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    let head = format!(
-        "HTTP/1.1 200 OK\r\n\
-         Content-Type: multipart/mixed; boundary={boundary}\r\n\
-         Content-Length: {}\r\n\
-         \r\n",
-        body.len()
-    );
-    let response = [head.as_bytes(), &body].concat();
+    let mut response = Some(HttpResponse {
+        status: HttpStatusCode(200),
+        version: "HTTP/1.1".into(),
+        headers: vec![(
+            "content-type".into(),
+            format!("multipart/mixed; boundary={boundary}"),
+        )],
+        body,
+    });
 
     let auth = HttpAuthBearer::new("token");
-    let mut batch = GmailBatch::<Value>::new(&auth, &requests).unwrap();
-    let mut reads = [response.as_slice(), b""].into_iter();
-    let mut arg: Option<&[u8]> = None;
+    let batch = pin!(gmail_batch::<_, Value>(Io::<Http>::new(), &auth, &requests));
+    let mut pump = Pump::<Http, _, _>::new(batch, ReadBuffer::new(1, 1));
 
-    let out = loop {
-        match batch.resume(arg.take()) {
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                arg = Some(reads.next().expect("asks for a read after EOF"));
+    let responses = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: HttpYield::Send(_),
+                answer,
+            } => {
+                let response = response.take().expect("asks a second exchange");
+                answer.reply(HttpOutput::Send(Ok(response)));
             }
-            GmailCoroutineState::Complete(Ok(out)) => break out,
-            GmailCoroutineState::Complete(Err(_)) => return,
+            PumpState::Yielded { .. } => panic!("asks a stream"),
+            PumpState::Complete(Ok(responses)) => break responses,
+            PumpState::Complete(Err(_)) => return,
         }
     };
 
-    assert_eq!(out.response.len(), requests.len());
+    assert_eq!(responses.len(), requests.len());
 
-    for (request, response) in requests.iter().zip(&out.response) {
+    for (request, response) in requests.iter().zip(&responses) {
         let missing = matches!(response.result, Err(GmailBatchResponseError::Missing));
 
         assert_eq!(response.id, request.id);

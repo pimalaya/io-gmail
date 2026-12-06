@@ -1,11 +1,36 @@
-//! HTTP/JSON transport every Gmail coroutine delegates to.
+//! The exchange every Gmail coroutine runs.
 //!
-//! Builds the authorized request and parses the JSON response, or the
-//! Gmail error envelope on failure.
+//! [`gmail_request`], [`gmail_request_json`] and [`gmail_request_with`]
+//! build the authorized request (bearer token, JSON in and out);
+//! [`gmail_send`] asks it with one [`HttpSend`] and parses either the 2xx
+//! body or Gmail's error envelope into [`GmailSendError`]. A 3xx fails
+//! with [`GmailSendError::UnexpectedRedirect`]: Gmail calls follow no
+//! redirect.
 //!
 //! Gmail API reference: <https://developers.google.com/gmail/api/reference/rest>.
+//!
+//! # Example
+//!
+//! A raw call, as a passthrough command would send one:
+//!
+//! ```rust,no_run
+//! use io_gmail::v1::{
+//!     client::{GmailClient, GmailClientStd, IO},
+//!     send::{gmail_api_url, gmail_request, gmail_send},
+//! };
+//! use io_http::rfc6750::bearer::HttpAuthBearer;
+//! use serde_json::Value;
+//!
+//! let mut client = GmailClientStd::new("token", Default::default());
+//! let url = gmail_api_url(&["users", "me", "labels"]).unwrap();
+//! let auth = HttpAuthBearer::new("token");
+//! let request = gmail_request(&auth, "GET", url).unwrap();
+//! let labels: Value = client.run(gmail_send(IO, request)).unwrap();
+//!
+//! println!("{labels}");
+//! ```
 
-use core::{marker::PhantomData, time::Duration};
+use core::{fmt, time::Duration};
 
 use alloc::{
     format,
@@ -13,15 +38,12 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
     rfc3986::path::{HttpUrlBuildError, http_url_build},
     rfc6750::bearer::HttpAuthBearer,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
-    },
-    rfc9112::send::{Http11Send, Http11SendError},
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
 };
 use log::{debug, trace};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -29,7 +51,7 @@ use serde_json::Value;
 use thiserror::Error;
 use url::Url;
 
-use crate::{coroutine::*, v1::query::GmailQueryError};
+use crate::v1::query::GmailQueryError;
 
 /// Base URL of the Gmail REST API v1.
 pub const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/";
@@ -63,12 +85,38 @@ impl<'de> Deserialize<'de> for GmailNoResponse {
     }
 }
 
+/// A URL as the library logs and displays it: its scheme, host, port and
+/// path, never its userinfo, query or fragment.
+pub(crate) struct GmailUrlLog<'a>(pub &'a Url);
+
+impl fmt::Display for GmailUrlLog<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let url = self.0;
+
+        write!(f, "{}://", url.scheme())?;
+
+        if let Some(host) = url.host_str() {
+            f.write_str(host)?;
+        }
+
+        if let Some(port) = url.port() {
+            write!(f, ":{port}")?;
+        }
+
+        f.write_str(url.path())
+    }
+}
+
 /// Errors that can occur during a Gmail exchange.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum GmailSendError {
-    /// The underlying HTTP exchange failed.
+    /// The HTTP exchange failed: the connection could not open
+    /// ([`HttpSendError::Connect`]), was lost
+    /// ([`HttpSendError::Net`]), or the response could not be read; or
+    /// the request was refused before any byte of it was sent
+    /// ([`HttpSendError::is_refused`]).
     #[error("Gmail HTTP request failed: {0}")]
-    Send(#[from] Http11SendError),
+    Send(#[from] HttpSendError),
     /// The request body could not be serialized to JSON.
     #[error("Gmail request serialization failed: {0}")]
     SerializeRequest(#[source] serde_json::Error),
@@ -84,9 +132,28 @@ pub enum GmailSendError {
     /// Gmail returned a non-2xx status with its error envelope.
     #[error("{0}")]
     Api(GmailApiError),
-    /// The server answered with a redirect, which is never followed.
-    #[error("Gmail server returned an unexpected redirect")]
-    UnexpectedRedirect,
+    /// The server answered with a redirect, to this URL, which is never
+    /// followed.
+    #[error("Gmail server returned an unexpected redirect to {}", GmailUrlLog(.0))]
+    UnexpectedRedirect(Url),
+}
+
+impl fmt::Debug for GmailSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
+            Self::ParseResponse(err) => f.debug_tuple("ParseResponse").field(err).finish(),
+            Self::ParseUrl(err) => f.debug_tuple("ParseUrl").field(err).finish(),
+            Self::InvalidRequest(reason) => f.debug_tuple("InvalidRequest").field(reason).finish(),
+            Self::Api(err) => f.debug_tuple("Api").field(err).finish(),
+            Self::UnexpectedRedirect(url) => {
+                let url = GmailUrlLog(url);
+                let url = format_args!("{url}");
+                f.debug_tuple("UnexpectedRedirect").field(&url).finish()
+            }
+        }
+    }
 }
 
 impl GmailSendError {
@@ -246,167 +313,121 @@ impl GmailApiError {
         self.status == 404
     }
 }
-
-/// Terminal value of a successful Gmail exchange.
-#[derive(Clone, Debug)]
-pub struct GmailSendOutput<T> {
-    /// The parsed 2xx response body.
-    pub response: T,
-    /// Whether the server allows reusing the TCP/TLS connection.
-    pub keep_alive: bool,
+/// Builds an authorized, bodiless Gmail request: `method` on `url`,
+/// accepting JSON.
+///
+/// A token holding a control character is refused.
+pub fn gmail_request(
+    auth: &HttpAuthBearer,
+    method: &str,
+    url: Url,
+) -> Result<HttpRequest, GmailSendError> {
+    gmail_request_with(auth, method, url, None, Vec::new())
 }
 
-/// I/O-free coroutine sending one authorized HTTP request and parsing
-/// the JSON response into `T`.
-pub struct GmailSend<T> {
-    state: State,
-    _phantom: PhantomData<T>,
+/// Builds an authorized Gmail request: `method` on `url` with `body` as
+/// JSON.
+///
+/// The body is serialized first, then the token checked as
+/// [`gmail_request`] does.
+pub fn gmail_request_json<B: Serialize + ?Sized>(
+    auth: &HttpAuthBearer,
+    method: &str,
+    url: Url,
+    body: &B,
+) -> Result<HttpRequest, GmailSendError> {
+    let body = serde_json::to_vec(body).map_err(GmailSendError::SerializeRequest)?;
+    gmail_request_with(auth, method, url, Some("application/json"), body)
 }
 
-impl<T: DeserializeOwned> GmailSend<T> {
-    /// Builds a GET request against the given URL.
-    pub fn get(auth: &HttpAuthBearer, url: Url) -> Result<Self, GmailSendError> {
-        Self::with_method(auth, "GET", url, None, Vec::new())
+/// Builds an authorized Gmail request: `method` on `url`, accepting JSON,
+/// carrying `body` under `content_type` when given.
+///
+/// A token holding a control character is refused.
+pub fn gmail_request_with(
+    auth: &HttpAuthBearer,
+    method: &str,
+    url: Url,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<HttpRequest, GmailSendError> {
+    let authorization = gmail_authorization(auth)?;
+
+    debug!("prepare request to send");
+    trace!("method: {method}");
+    trace!("url: {}", GmailUrlLog(&url));
+
+    let mut request = HttpRequest::get(url)
+        .header("Accept", "application/json")
+        .header("Authorization", authorization)
+        .body(body);
+
+    if let Some(content_type) = content_type {
+        request = request.header("Content-Type", content_type);
     }
 
-    /// Builds a DELETE request against the given URL.
-    pub fn delete(auth: &HttpAuthBearer, url: Url) -> Result<Self, GmailSendError> {
-        Self::with_method(auth, "DELETE", url, None, Vec::new())
-    }
+    request.method = method.into();
 
-    /// Builds a POST request with the given value as JSON body.
-    pub fn post_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GmailSendError> {
-        let body = serde_json::to_vec(body).map_err(GmailSendError::SerializeRequest)?;
-        Self::with_method(auth, "POST", url, Some("application/json"), body)
-    }
-
-    /// Builds a PUT request with the given value as JSON body.
-    pub fn put_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GmailSendError> {
-        let body = serde_json::to_vec(body).map_err(GmailSendError::SerializeRequest)?;
-        Self::with_method(auth, "PUT", url, Some("application/json"), body)
-    }
-
-    /// Builds a PATCH request with the given value as JSON body.
-    pub fn patch_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GmailSendError> {
-        let body = serde_json::to_vec(body).map_err(GmailSendError::SerializeRequest)?;
-        Self::with_method(auth, "PATCH", url, Some("application/json"), body)
-    }
-
-    /// Builds a request with an arbitrary method, content type and body.
-    ///
-    /// A token holding a control character is refused.
-    pub fn with_method(
-        auth: &HttpAuthBearer,
-        method: &str,
-        url: Url,
-        content_type: Option<&str>,
-        body: Vec<u8>,
-    ) -> Result<Self, GmailSendError> {
-        let host = url.host_str().unwrap_or("localhost");
-        let authorization = gmail_authorization(auth)?;
-
-        let mut request = HttpRequest::get(url.clone())
-            .header("Host", host)
-            .header("Accept", "application/json")
-            .header("Authorization", authorization)
-            .body(body);
-
-        if let Some(content_type) = content_type {
-            request = request.header("Content-Type", content_type);
-        }
-
-        request.method = method.into();
-
-        debug!("prepare request to send");
-        trace!("method: {method}");
-        trace!("url: {url}");
-
-        Ok(Self {
-            state: State::Send(Http11Send::new(request)),
-            _phantom: PhantomData,
-        })
-    }
+    Ok(request)
 }
 
-impl<T: DeserializeOwned> GmailCoroutine for GmailSend<T> {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<T>, GmailSendError>;
+/// Sends `request` and parses its 2xx JSON body into `T`.
+///
+/// An empty 2xx body (a DELETE, or a list endpoint with an empty
+/// collection such as `settings.filters.list`) reads as `{}`:
+/// [`GmailNoResponse`] ignores it and struct responses fall back to their
+/// `#[serde(default)]` fields, where `null` would fail every struct
+/// response.
+///
+/// The response is held as its body alone while it is parsed, so that
+/// reading it holds no more than the body beside the value parsed from
+/// it.
+pub async fn gmail_send<V, T>(io: Io<V>, request: HttpRequest) -> Result<T, GmailSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    let HttpResponse { body, .. } = gmail_exchange(io, request).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    GmailCoroutineState::Yielded(GmailYield::WantsRead)
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    GmailCoroutineState::Yielded(GmailYield::WantsWrite(bytes))
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                    GmailCoroutineState::Complete(Err(GmailSendError::UnexpectedRedirect))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    GmailCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                    response,
-                    remaining,
-                    keep_alive,
-                })) => {
-                    // NOTE: the receive buffer keeps the capacity of the
-                    // whole response, free it before parsing the body.
-                    drop(remaining);
+    let body = if body.is_empty() {
+        b"{}".as_slice()
+    } else {
+        body.as_slice()
+    };
 
-                    if response.status.is_success() {
-                        // NOTE: an empty 2xx body (a DELETE, or a list endpoint
-                        // with an empty collection such as
-                        // `settings.filters.list`) is normalised to `{}`.
-                        // `GmailNoResponse` ignores it and struct responses
-                        // fall back to their `#[serde(default)]` fields;
-                        // `null` would fail every struct response with
-                        // "invalid type: null".
-                        let body = if response.body.is_empty() {
-                            b"{}".as_slice()
-                        } else {
-                            response.body.as_slice()
-                        };
-
-                        match serde_json::from_slice::<T>(body) {
-                            Ok(response) => GmailCoroutineState::Complete(Ok(GmailSendOutput {
-                                response,
-                                keep_alive,
-                            })),
-                            Err(err) => GmailCoroutineState::Complete(Err(
-                                GmailSendError::ParseResponse(err),
-                            )),
-                        }
-                    } else {
-                        let mut err = GmailApiError::parse(*response.status, &response.body);
-                        let delay = response.header("retry-after").and_then(parse_delay);
-
-                        err.retry_after = delay.or(err.retry_after);
-
-                        GmailCoroutineState::Complete(Err(GmailSendError::Api(err)))
-                    }
-                }
-            },
-        }
-    }
+    serde_json::from_slice(body).map_err(GmailSendError::ParseResponse)
 }
 
-enum State {
-    Send(Http11Send),
+/// Sends `request` with one [`HttpSend`] and gives its 2xx response.
+///
+/// A redirect fails with [`GmailSendError::UnexpectedRedirect`], any
+/// other non-2xx status with [`GmailSendError::Api`], its delay taken
+/// from the `Retry-After` header first.
+pub(crate) async fn gmail_exchange<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: HttpRequest,
+) -> Result<HttpResponse, GmailSendError> {
+    let url = request.url.clone();
+
+    debug!("send gmail request");
+    trace!("url: {}", GmailUrlLog(&url));
+
+    let response = http_send(io, HttpSendParams::new(request)).await?;
+
+    if let Some(redirect) = HttpRedirect::from_response(&url, &response) {
+        return Err(GmailSendError::UnexpectedRedirect(redirect.url));
+    }
+
+    if !response.status.is_success() {
+        let mut err = GmailApiError::parse(*response.status, &response.body);
+        let delay = response.header("retry-after").and_then(parse_delay);
+
+        err.retry_after = delay.or(err.retry_after);
+
+        return Err(GmailSendError::Api(err));
+    }
+
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -431,7 +452,7 @@ struct ErrorBody {
 #[serde(rename_all = "camelCase")]
 struct ErrorItem {
     reason: Option<String>,
-    // NOTE: read loosely, so an unexpected shape cannot fail the envelope.
+    /// Read loosely, so that an unexpected shape cannot fail the envelope.
     retry_delay: Option<Value>,
 }
 
@@ -543,7 +564,28 @@ pub(crate) fn gmail_authorization(auth: &HttpAuthBearer) -> Result<String, Gmail
 
 #[cfg(test)]
 mod tests {
-    use crate::v1::send::{GmailSendError, gmail_api_url};
+    use alloc::{string::ToString, vec};
+
+    use io_free::io::Io;
+    use io_http::{
+        coroutine::{Http, HttpSendError},
+        rfc6750::bearer::HttpAuthBearer,
+        rfc9112::send::Http11SendError,
+    };
+    use serde_json::Value;
+
+    use crate::{
+        script::*,
+        v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send},
+    };
+
+    const IO: Io<Http> = Io::new();
+
+    fn get(path: &[&str]) -> io_http::rfc9110::request::HttpRequest {
+        let auth = HttpAuthBearer::new("fake-token");
+        let url = gmail_api_url(path).unwrap();
+        gmail_request(&auth, "GET", url).unwrap()
+    }
 
     #[test]
     fn empty_and_dot_segments_are_refused() {
@@ -579,5 +621,102 @@ mod tests {
         );
         assert_eq!(url.query(), None);
         assert_eq!(url.fragment(), None);
+    }
+
+    /// The request asked is the one built, the host of its URL written by
+    /// the host's serialiser.
+    #[test]
+    fn request_is_asked_as_built() {
+        let request = get(&["users", "me", "profile"]);
+        let run = script(gmail_send::<_, Value>(IO, request), vec![ok(b"{}")]);
+        let wire = run.wire();
+
+        assert!(
+            wire.starts_with("GET /gmail/v1/users/me/profile HTTP/1.1\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("host: gmail.googleapis.com\r\n"), "{wire}");
+        assert!(
+            wire.contains("Authorization: Bearer fake-token\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
+    }
+
+    #[test]
+    fn empty_success_body_reads_as_an_empty_object() {
+        let request = get(&["users", "me", "labels", "L1"]);
+        let run = script(
+            gmail_send::<_, GmailNoResponse>(IO, request),
+            vec![send(204, b"")],
+        );
+        assert_eq!(run.output.unwrap(), GmailNoResponse);
+
+        let request = get(&["users", "me", "labels", "L1"]);
+        let run = script(gmail_send::<_, Value>(IO, request), vec![send(200, b"")]);
+        assert_eq!(run.output.unwrap(), serde_json::json!({}));
+    }
+
+    /// A redirect is a value, never followed; neither its message nor its
+    /// `Debug` holds the userinfo or the query of the URL it names.
+    #[test]
+    fn redirect_returns_unexpected_redirect() {
+        let location = "https://alice:hunter2@other.example.com/gmail/?token=s3cr3t";
+        let request = get(&["users", "me", "profile"]);
+        let reply = send_with(302, &[("Location", location)]);
+        let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
+        let err = run.output.unwrap_err();
+        let message = err.to_string();
+
+        assert!(
+            matches!(&err, GmailSendError::UnexpectedRedirect(url) if url.as_str() == location),
+            "{err:?}"
+        );
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+        assert!(
+            message.ends_with("https://other.example.com/gmail/"),
+            "{message}"
+        );
+
+        let debug = alloc::format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(
+            debug.contains("https://other.example.com/gmail/"),
+            "{debug}"
+        );
+    }
+
+    /// A 3xx carrying no location reads as its status.
+    #[test]
+    fn redirect_without_location_returns_api_error() {
+        let request = get(&["users", "me", "profile"]);
+        let run = script(gmail_send::<_, Value>(IO, request), vec![send(302, b"")]);
+
+        assert_eq!(run.output.unwrap_err().status(), Some(302));
+    }
+
+    #[test]
+    fn host_failure_returns_send_error() {
+        let request = get(&["users", "me", "profile"]);
+        let reply = fail(HttpSendError::Send(Http11SendError::Eof));
+        let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
+
+        assert!(matches!(
+            run.output.unwrap_err(),
+            GmailSendError::Send(HttpSendError::Send(Http11SendError::Eof))
+        ));
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        let auth = HttpAuthBearer::new("fake\r\nX-Injected: 1");
+        let url = gmail_api_url(&["users", "me", "profile"]).unwrap();
+        let result = gmail_request(&auth, "GET", url);
+
+        assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
     }
 }

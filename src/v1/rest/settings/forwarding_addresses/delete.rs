@@ -3,53 +3,39 @@
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.forwardingAddresses/delete>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
 /// I/O-free coroutine deleting a forwarding address from a Gmail
 /// account (`users.settings.forwardingAddresses.delete`).
-pub struct GmailForwardingAddressDelete {
-    send: GmailSend<GmailNoResponse>,
-}
+///
+/// Sends the `users.settings.forwardingAddresses.delete` request for
+/// the given forwarding email.
+pub async fn gmail_forwarding_address_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    forwarding_email: &str,
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail forwarding address deletion");
+    trace!("forwarding_email: {forwarding_email:?}");
 
-impl GmailForwardingAddressDelete {
-    /// Builds the `users.settings.forwardingAddresses.delete` request for
-    /// the given forwarding email.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        forwarding_email: &str,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail forwarding address deletion");
-        trace!("forwarding_email: {forwarding_email:?}");
+    let url = gmail_api_url(&[
+        "users",
+        user_id,
+        "settings",
+        "forwardingAddresses",
+        forwarding_email,
+    ])?;
+    let request = gmail_request(auth, "DELETE", url)?;
 
-        let url = gmail_api_url(&[
-            "users",
-            user_id,
-            "settings",
-            "forwardingAddresses",
-            forwarding_email,
-        ])?;
-        let send = GmailSend::delete(auth, url)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("forwarding address deleted");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailForwardingAddressDelete {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("forwarding address deleted");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

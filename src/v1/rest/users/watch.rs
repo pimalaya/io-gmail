@@ -4,15 +4,12 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
 use log::{debug, trace};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-};
+use crate::v1::send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send};
 
 /// Push-notification watch request body (`users.watch`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
@@ -52,35 +49,24 @@ pub struct GmailWatchResponse {
 }
 
 /// I/O-free coroutine setting up Gmail push notifications (`users.watch`).
-pub struct GmailWatch {
-    send: GmailSend<GmailWatchResponse>,
-}
+///
+/// Sends the `users.watch` request from the given [`GmailWatchRequest`].
+pub async fn gmail_watch<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &HttpAuthBearer,
+    user_id: &str,
+    request: &GmailWatchRequest,
+) -> Result<GmailWatchResponse, GmailSendError> {
+    debug!("prepare gmail watch");
+    trace!("request: {request:?}");
 
-impl GmailWatch {
-    /// Builds the `users.watch` request from the given [`GmailWatchRequest`].
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        request: &GmailWatchRequest,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail watch");
-        trace!("request: {request:?}");
+    let url = gmail_api_url(&["users", user_id, "watch"])?;
+    let request = gmail_request_json(auth, "POST", url, request)?;
 
-        let url = gmail_api_url(&["users", user_id, "watch"])?;
-        let send = GmailSend::post_json(auth, url, request)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("watch established");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailWatch {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailWatchResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("watch established");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }
