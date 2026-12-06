@@ -9,7 +9,7 @@ status: current
 How `gmail_history_poll` watches a mailbox, one round per call: where a round starts, what it reports and when it fails.
 
 ### Requirement: A history poll round asks nothing but HTTP
-`gmail_history_poll(io, auth, user_id, mailbox, history_id)` SHALL run one round and give a `GmailHistoryPollEvent` carrying the cursor of the next round (`history_id()`): without `history_id`, `Started` with the cursor of `users.getProfile`; with one, `Diff` with the changes since it, or `Expired` with the cursor of `users.getProfile` when the listing answers 404. It SHALL ask no clock and no sleep: the caller runs the next round `GMAIL_HISTORY_POLL_INTERVAL` (30 s) later. A listing naming no cursor SHALL leave the one given.
+`gmail_history_poll(io, http_auth, user_id, mailbox, history_id)` SHALL run one round and give a `GmailHistoryPollEvent` carrying the cursor of the next round (`history_id()`): without `history_id`, `Started` with the cursor of `users.getProfile`; with one, `Diff` with the changes since it, or `Expired` with the cursor of `users.getProfile` when the listing answers 404. It SHALL ask no clock and no sleep: the caller runs the next round `GMAIL_HISTORY_POLL_INTERVAL` (30 s) later. A listing naming no cursor SHALL leave the one given.
 
 #### Scenario: A watch from scratch
 - GIVEN a profile whose history id is `100`
@@ -30,7 +30,7 @@ A round without a cursor SHALL take it from `users.getProfile` and give `Started
 - THEN it fails with `MissingHistoryId` and sends no listing
 
 ### Requirement: The token can be replaced between rounds
-Every request of a round SHALL carry the `auth` the round was given, so that a caller replaces an expiring token between two rounds.
+Every request of a round SHALL carry the `http_auth` the round was given, so that a caller replaces an expiring token between two rounds.
 
 #### Scenario: A token replaced between rounds
 - GIVEN a round that gave the cursor `200`

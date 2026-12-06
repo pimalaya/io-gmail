@@ -4,8 +4,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.forwardingAddresses/delete>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
@@ -16,7 +17,7 @@ use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_requ
 /// the given forwarding email.
 pub async fn gmail_forwarding_address_delete<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     forwarding_email: &str,
 ) -> Result<GmailNoResponse, GmailSendError> {
@@ -30,7 +31,7 @@ pub async fn gmail_forwarding_address_delete<V: Yields<HttpSend>>(
         "forwardingAddresses",
         forwarding_email,
     ])?;
-    let request = gmail_request(auth, "DELETE", url)?;
+    let request = gmail_request(http_auth, "DELETE", url)?;
 
     let out = gmail_send(io, request).await?;
 

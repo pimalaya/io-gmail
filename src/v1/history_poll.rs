@@ -23,8 +23,9 @@ use core::time::Duration;
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use thiserror::Error;
 
 use crate::v1::{
@@ -119,11 +120,11 @@ impl GmailHistoryPollEvent {
 /// error fails the round, without a diff, so that the cursor given still
 /// covers what was not reported.
 ///
-/// Every request carries `auth`: a caller replaces an expiring token
+/// Every request carries `http_auth`: a caller replaces an expiring token
 /// between two rounds.
 pub async fn gmail_history_poll<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     mailbox: &str,
     history_id: Option<&str>,
@@ -134,7 +135,7 @@ pub async fn gmail_history_poll<V: Yields<HttpSend>>(
     trace!("history_id: {history_id:?}");
 
     let Some(history_id) = history_id else {
-        let history_id = gmail_history_poll_baseline(io, auth, user_id).await?;
+        let history_id = gmail_history_poll_baseline(io, http_auth, user_id).await?;
         return Ok(GmailHistoryPollEvent::Started(history_id));
     };
 
@@ -155,11 +156,11 @@ pub async fn gmail_history_poll<V: Yields<HttpSend>>(
             page_token: page_token.as_deref(),
         };
 
-        let response = match gmail_history_list(io, auth, user_id, &params).await {
+        let response = match gmail_history_list(io, http_auth, user_id, &params).await {
             Ok(response) => response,
             Err(err) if err.is_history_expired() => {
                 debug!("history cursor expired, re-baselining");
-                let history_id = gmail_history_poll_baseline(io, auth, user_id).await?;
+                let history_id = gmail_history_poll_baseline(io, http_auth, user_id).await?;
                 return Ok(GmailHistoryPollEvent::Expired(history_id));
             }
             Err(err) => return Err(err.into()),
@@ -203,7 +204,7 @@ pub async fn gmail_history_poll<V: Yields<HttpSend>>(
     for id in &cycle.added_ids {
         let format = GmailMessageFormat::Metadata;
 
-        match gmail_message_get(io, auth, user_id, id, format, &[]).await {
+        match gmail_message_get(io, http_auth, user_id, id, format, &[]).await {
             Ok(message) => added.push(message),
             Err(err) if err.is_not_found() => {
                 trace!("skip message gone since its listing: {err}");
@@ -229,10 +230,10 @@ pub async fn gmail_history_poll<V: Yields<HttpSend>>(
 /// The current history cursor of the mailbox, from `users.getProfile`.
 async fn gmail_history_poll_baseline<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
 ) -> Result<String, GmailHistoryPollError> {
-    let profile = gmail_profile_get(io, auth, user_id).await?;
+    let profile = gmail_profile_get(io, http_auth, user_id).await?;
     let history_id = profile.history_id.filter(|id| !id.is_empty());
     let history_id = history_id.ok_or(GmailHistoryPollError::MissingHistoryId)?;
 

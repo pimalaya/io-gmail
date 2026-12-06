@@ -15,12 +15,12 @@ use io_gmail::v1::{
         },
         labels::{
             GmailLabel, GmailLabelListVisibility, GmailLabelType, create::gmail_label_create,
-            delete::gmail_label_delete, list::gmail_labels_list, patch::gmail_label_patch,
+            delete::gmail_label_delete, list::gmail_label_list, patch::gmail_label_patch,
             update::gmail_label_update,
         },
         messages::{
             GmailMessageListVisibility, decode_raw, encode_raw,
-            list::{GmailMessagesListParams, gmail_messages_list},
+            list::{GmailMessageListParams, gmail_message_list},
         },
         settings::{
             GmailAutoForwarding, GmailDisposition, GmailExpungeBehavior, GmailImapSettings,
@@ -33,12 +33,12 @@ use io_gmail::v1::{
     },
     send::{GmailSendError, parse_api_error},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use secrecy::SecretString;
 
 use common::{IO, empty_response, http_response, json_response, refused, run};
 
-fn auth() -> HttpAuthBearer {
-    HttpAuthBearer::new("fake-token")
+fn auth() -> SecretString {
+    SecretString::from("Bearer fake-token")
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn lists_labels() {
         "HTTP/1.1 200 OK",
         r#"{"labels":[{"id":"INBOX","name":"INBOX","type":"system"}]}"#,
     );
-    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
+    let (ret, _) = run(gmail_label_list(IO, &auth(), "me"), &response);
     let out = ret.unwrap();
 
     assert_eq!(out.labels.len(), 1);
@@ -110,7 +110,7 @@ fn rejects_empty_label_name() {
 #[test]
 fn refuses_tokens_holding_control_characters() {
     for token in ["fake\n", "fake\r\nX-Injected: 1", "fa\tke", "fa\u{7f}ke"] {
-        let auth = HttpAuthBearer::new(token);
+        let auth = SecretString::from(format!("Bearer {token}"));
 
         let Some(Err(GmailSendError::InvalidRequest(message))) =
             refused(gmail_profile_get(IO, &auth, "me"))
@@ -164,7 +164,7 @@ fn surfaces_api_errors() {
         "HTTP/1.1 403 Forbidden",
         r#"{"error":{"code":403,"message":"insufficient permissions"}}"#,
     );
-    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
+    let (ret, _) = run(gmail_label_list(IO, &auth(), "me"), &response);
 
     match ret.unwrap_err() {
         GmailSendError::Api(err) => {
@@ -219,7 +219,7 @@ fn reads_label_values_it_does_not_know() {
         "HTTP/1.1 200 OK",
         r#"{"labels":[{"id":"Label_1","name":"todo","type":"shared","messageListVisibility":"dim","labelListVisibility":"labelShowIfStarred"}]}"#,
     );
-    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), &response);
+    let (ret, _) = run(gmail_label_list(IO, &auth(), "me"), &response);
     let label = &ret.unwrap().labels[0];
 
     assert_eq!(label.id, "Label_1");
@@ -392,7 +392,7 @@ fn refuses_params_it_cannot_flatten() {
 }
 
 fn api_error(response: &[u8]) -> GmailSendError {
-    let (ret, _) = run(gmail_labels_list(IO, &auth(), "me"), response);
+    let (ret, _) = run(gmail_label_list(IO, &auth(), "me"), response);
     ret.unwrap_err()
 }
 
@@ -512,13 +512,13 @@ fn lists_account_messages() {
         "HTTP/1.1 200 OK",
         r#"{"messages":[{"id":"18c2f0a1","threadId":"18c2f0a0"},{"id":"18c2f09f","threadId":"18c2f09f"}],"nextPageToken":"page-2","resultSizeEstimate":1000}"#,
     );
-    let params = GmailMessagesListParams {
+    let params = GmailMessageListParams {
         max_results: Some(500),
         page_token: Some("page-1"),
         include_spam_trash: true,
         ..Default::default()
     };
-    let (ret, written) = run(gmail_messages_list(IO, &auth(), "me", &params), &response);
+    let (ret, written) = run(gmail_message_list(IO, &auth(), "me", &params), &response);
     let out = ret.unwrap();
 
     let request = String::from_utf8_lossy(&written);

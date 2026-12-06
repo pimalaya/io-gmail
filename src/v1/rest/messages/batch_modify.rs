@@ -5,8 +5,9 @@
 use alloc::string::String;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::send::{
@@ -25,9 +26,9 @@ struct GmailMessageBatchModifyRequest<'a> {
 ///
 /// Sends the `users.messages.batchModify` request adding and
 /// removing the given label ids on the given message ids.
-pub async fn gmail_messages_batch_modify<V: Yields<HttpSend>>(
+pub async fn gmail_message_batch_modify<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     ids: &[String],
     add_label_ids: &[String],
@@ -44,7 +45,7 @@ pub async fn gmail_messages_batch_modify<V: Yields<HttpSend>>(
         add_label_ids,
         remove_label_ids,
     };
-    let request = gmail_request_json(auth, "POST", url, &body)?;
+    let request = gmail_request_json(http_auth, "POST", url, &body)?;
 
     let out = gmail_send(io, request).await?;
 

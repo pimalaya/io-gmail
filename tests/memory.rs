@@ -10,7 +10,8 @@ use std::{
 };
 
 use io_gmail::v1::rest::messages::{GmailMessageFormat, get::gmail_message_get};
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_http::coroutine::HttpOutput;
+use secrecy::SecretString;
 
 use common::{IO, json, json_response, layered, script};
 
@@ -60,7 +61,7 @@ const MAX_PEAK_HANDED: usize = RAW_LEN + 64 * 1024;
 #[test]
 fn reads_a_raw_message_within_twice_its_size() {
     let body = format!(r#"{{"id":"m1","raw":"{}"}}"#, "A".repeat(RAW_LEN));
-    let auth = HttpAuthBearer::new("fake-token");
+    let auth = SecretString::from("Bearer fake-token");
 
     let response = json_response("HTTP/1.1 200 OK", &body);
     let reads: Vec<&[u8]> = response.chunks(READ_LEN).collect();
@@ -88,7 +89,7 @@ fn reads_a_raw_message_within_twice_its_size() {
     PEAK.store(before, Ordering::Relaxed);
 
     let coroutine = gmail_message_get(IO, &auth, "me", "m1", GmailMessageFormat::Raw, &[]);
-    let run = script(coroutine, vec![response]);
+    let run = script(coroutine, vec![HttpOutput::Send(Ok(response))]);
     let peak = PEAK.load(Ordering::Relaxed) - before;
 
     assert_eq!(run.output.unwrap().raw.unwrap().len(), RAW_LEN);

@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/send>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     rest::messages::{GmailMessage, GmailMessageId},
@@ -16,7 +17,7 @@ use crate::v1::{
 /// Sends the `users.messages.send` request for the given message.
 pub async fn gmail_message_send<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message: &GmailMessage,
 ) -> Result<GmailMessageId, GmailSendError> {
@@ -24,7 +25,7 @@ pub async fn gmail_message_send<V: Yields<HttpSend>>(
     trace!("message: {message:?}");
 
     let url = gmail_api_url(&["users", user_id, "messages", "send"])?;
-    let request = gmail_request_json(auth, "POST", url, message)?;
+    let request = gmail_request_json(http_auth, "POST", url, message)?;
 
     let out = gmail_send(io, request).await?;
 

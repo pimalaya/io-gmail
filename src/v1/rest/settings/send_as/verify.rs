@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/verify>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send};
 
@@ -14,7 +15,7 @@ use crate::v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_requ
 /// Sends the `users.settings.sendAs.verify` request for the given alias.
 pub async fn gmail_send_as_verify<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     send_as_email: &str,
 ) -> Result<GmailNoResponse, GmailSendError> {
@@ -29,7 +30,7 @@ pub async fn gmail_send_as_verify<V: Yields<HttpSend>>(
         send_as_email,
         "verify",
     ])?;
-    let request = gmail_request(auth, "POST", url)?;
+    let request = gmail_request(http_auth, "POST", url)?;
 
     let out = gmail_send(io, request).await?;
 

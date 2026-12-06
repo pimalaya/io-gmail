@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#54647cf22f7359fbfe755bec9d70a245b2e4c9ed"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#910c3087c06fd9fa5dd14f37c9c1259556483f4c"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -536,7 +536,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#118fb57b35c344cfef04fac85d52e4990b89f39a"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#2d8079a42ceb4f8c188473c51495ea7fbf8333d6"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",

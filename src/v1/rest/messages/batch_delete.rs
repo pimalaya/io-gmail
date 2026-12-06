@@ -5,8 +5,9 @@
 use alloc::string::String;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::send::{
@@ -22,9 +23,9 @@ struct GmailMessageBatchDeleteRequest<'a> {
 ///
 /// Sends the `users.messages.batchDelete` request for the given
 /// message ids.
-pub async fn gmail_messages_batch_delete<V: Yields<HttpSend>>(
+pub async fn gmail_message_batch_delete<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     ids: &[String],
 ) -> Result<GmailNoResponse, GmailSendError> {
@@ -33,7 +34,7 @@ pub async fn gmail_messages_batch_delete<V: Yields<HttpSend>>(
 
     let url = gmail_api_url(&["users", user_id, "messages", "batchDelete"])?;
     let body = GmailMessageBatchDeleteRequest { ids };
-    let request = gmail_request_json(auth, "POST", url, &body)?;
+    let request = gmail_request_json(http_auth, "POST", url, &body)?;
 
     let out = gmail_send(io, request).await?;
 

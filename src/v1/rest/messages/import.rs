@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/import>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     query::to_field_pairs,
@@ -31,7 +32,7 @@ pub struct GmailMessageImportParams {
 /// Sends the `users.messages.import` request for the given message.
 pub async fn gmail_message_import<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     message: &GmailMessage,
     params: GmailMessageImportParams,
@@ -61,7 +62,7 @@ pub async fn gmail_message_import<V: Yields<HttpSend>>(
         }
     }
 
-    let request = gmail_request_json(auth, "POST", url, message)?;
+    let request = gmail_request_json(http_auth, "POST", url, message)?;
 
     let out = gmail_send(io, request).await?;
 

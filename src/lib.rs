@@ -29,10 +29,11 @@
 //! 1. **I/O-free coroutines** (`client` feature, on by default, `no_std`):
 //!    the whole Gmail REST logic, bound by `Yields<HttpSend>` only.
 //!    Without it the crate keeps the `no_std` resource types alone.
-//! 2. **Client surfaces** ([`v1::client`], `std` feature, implying
-//!    `client`): the [`GmailClient`](v1::client::GmailClient) and
+//! 2. **Client surfaces** ([`v1::client`], `client` feature): the
+//!    [`GmailClient`](v1::client::GmailClient) and
 //!    [`GmailClientAsync`](v1::client::GmailClientAsync) trait pair,
-//!    every method a default over `run`, and
+//!    every method a default over `run`, with no std; and, under the
+//!    `std` feature (implying `client`),
 //!    [`GmailClientStd`](v1::client::GmailClientStd), io-http's blocking
 //!    client over pimalaya-stream's `NetHost`. The crate picks no TLS
 //!    provider: the application enables one on pimalaya-stream.
@@ -49,9 +50,10 @@
 //! coroutine is a thin wrapper around one shared exchange,
 //! [`v1::send::gmail_send`]: it sends the authorized request built by
 //! [`v1::send::gmail_request`] or [`v1::send::gmail_request_json`]
-//! (bearer token, JSON in and out) and parses either the 2xx body or
-//! Gmail's error envelope into [`v1::send::GmailSendError`]. The envelope
-//! is kept whole in [`v1::send::GmailApiError`] (status,
+//! (the `Authorization` header value, JSON in and out) and parses either
+//! the 2xx body or Gmail's error envelope into
+//! [`v1::send::GmailSendError`]. The envelope is kept whole in
+//! [`v1::send::GmailApiError`] (status,
 //! `errors[].reason`, `status` and `details[].reason`), so callers match
 //! rate limits, quota answers and gone resources on Google's codes rather
 //! than on the message text. Redirects are never followed: a 3xx fails
@@ -67,7 +69,7 @@
 //! Public items follow `<Domain><Target><Verb><Ext>`: the domain is
 //! `Gmail`, the target-verb pair mirrors the REST method
 //! (`gmail_label_get` for `users.labels.get`,
-//! `gmail_messages_batch_delete` for `users.messages.batchDelete`) and the
+//! `gmail_message_batch_delete` for `users.messages.batchDelete`) and the
 //! extension distinguishes companions (`Params`, `Response`, `Error`).
 //! Pure data resources omit the verb (`GmailLabel`, `GmailMessage`); the
 //! target is omitted when the verb applies to the whole exchange
@@ -114,15 +116,17 @@
 //! ## Authentication
 //!
 //! io-gmail does no OAuth itself: the API only accepts OAuth 2.0 bearer
-//! tokens, so the credential is exactly a bare access token, and minting
-//! or refreshing it is the caller's responsibility.
+//! tokens, so the credential is the `Authorization` header value
+//! `Bearer <token>`, held as a `SecretString`, and minting or refreshing
+//! the token is the caller's responsibility.
 //!
 //! ## Logging
 //!
 //! Coroutines pair a `debug!` lifecycle line with one `trace!` per input
 //! variable when they start, and a `debug!` plus `trace!("out: ...")`
 //! when they complete; the crate never logs above `debug!`. A URL is
-//! logged as its scheme, host, port and path only.
+//! logged through io-http's `HttpUrlLog`: its userinfo marked
+//! `[REDACTED]@`, its query values redacted behind their keys.
 //!
 //! ## Example
 //!
@@ -140,9 +144,9 @@
 //! use io_gmail::v1::rest::users::get_profile::gmail_profile_get;
 //! use io_http::{
 //!     coroutine::{Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield},
-//!     rfc6750::bearer::HttpAuthBearer,
 //!     rfc9110::{response::HttpResponse, status::HttpStatusCode},
 //! };
+//! use secrecy::SecretString;
 //!
 //! /// The platform's own HTTP stack.
 //! fn platform_send(
@@ -158,7 +162,7 @@
 //!     })
 //! }
 //!
-//! let auth = HttpAuthBearer::new("token");
+//! let auth = SecretString::from("Bearer token");
 //! let coroutine = pin!(gmail_profile_get(Io::<Http>::new(), &auth, "me"));
 //! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
 //!

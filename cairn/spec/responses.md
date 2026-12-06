@@ -13,7 +13,7 @@ Every enum read from a response (`GmailLabelType`, `GmailLabelListVisibility`, `
 
 #### Scenario: A label of a new type
 - GIVEN a `users.labels.list` answer holding a label whose `type` is `shared`
-- WHEN `gmail_labels_list` reads it
+- WHEN `gmail_label_list` reads it
 - THEN the listing succeeds and the label's type is `Unknown`
 
 #### Scenario: An unknown visibility sent back
@@ -46,9 +46,9 @@ The read buffer is the host's. `gmail_send` SHALL keep nothing of the response b
 - THEN the peak of live bytes allocated meanwhile stays under 8 MiB and 64 KiB read by the layer, and, handed whole, under 4 MiB and 64 KiB over the response already held, so that a second copy of the body fails it
 
 ### Requirement: A redirect is never followed
-A 301, 302, 303, 307 or 308 carrying a location (`HttpRedirect::from_response`) SHALL fail with `GmailSendError::UnexpectedRedirect` carrying the URL it names, whose message and whose `Debug` show it without userinfo, query or fragment. Any other non-2xx status, a 3xx without a usable location included, SHALL fail with `GmailSendError::Api`: a 300, 304, 305 or 306 reads as its status, none of them being a redirect under io-http's `HttpRedirect` rules.
+A 301, 302, 303, 307 or 308 carrying a location (`HttpRedirect::from_response`) SHALL fail with `GmailSendError::UnexpectedRedirect` carrying the URL it names, whose message and whose `Debug` show it through io-http's `HttpUrlLog`: the userinfo marked `[REDACTED]@`, the query values redacted behind their keys, no fragment. Any other non-2xx status, a 3xx without a usable location included, SHALL fail with `GmailSendError::Api`: a 300, 304, 305 or 306 reads as its status, none of them being a redirect under io-http's `HttpRedirect` rules.
 
 #### Scenario: A redirect carrying a token
 - GIVEN a server answering 302 to `https://alice:hunter2@other.example.com/gmail/?token=s3cr3t`
 - WHEN `gmail_send` reads it
-- THEN it fails with `UnexpectedRedirect` holding that URL, its message ends with `https://other.example.com/gmail/`, and neither its message nor its `Debug` holds `hunter2` or `s3cr3t`
+- THEN it fails with `UnexpectedRedirect` holding that URL, its message ends with `https://[REDACTED]@other.example.com/gmail/?token=[REDACTED]`, and neither its message nor its `Debug` holds `hunter2` or `s3cr3t`

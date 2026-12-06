@@ -15,7 +15,7 @@ use io_gmail::v1::{
     rest::messages::{GmailMessage, GmailMessageFormat, modify::gmail_message_modify},
     send::{GMAIL_API_BASE, GmailSendError},
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -25,8 +25,8 @@ const BOUNDARY: &str = "batch_7Tq1kZ0yAAQ_ABrG3kyLhb0AAAA";
 
 const HEADERS: [&str; 3] = ["From", "Subject", "Date"];
 
-fn auth() -> HttpAuthBearer {
-    HttpAuthBearer::new("fake-token")
+fn auth() -> SecretString {
+    SecretString::from("Bearer fake-token")
 }
 
 fn metadata_get(id: &str) -> GmailBatchRequest {
@@ -553,7 +553,7 @@ fn refuses_fragment_in_request_path() {
 #[test]
 fn refuses_tokens_holding_control_characters() {
     for token in ["fake\n", "fake\r\nX-Injected: 1"] {
-        let auth = HttpAuthBearer::new(token);
+        let auth = SecretString::from(format!("Bearer {token}"));
         let result = refused(gmail_batch::<_, GmailMessage>(
             IO,
             &auth,

@@ -4,8 +4,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.forwardingAddresses/create>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     rest::settings::forwarding_addresses::GmailForwardingAddress,
@@ -19,7 +20,7 @@ use crate::v1::{
 /// the given forwarding address.
 pub async fn gmail_forwarding_address_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     address: &GmailForwardingAddress,
 ) -> Result<GmailForwardingAddress, GmailSendError> {
@@ -27,7 +28,7 @@ pub async fn gmail_forwarding_address_create<V: Yields<HttpSend>>(
     trace!("address: {address:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "forwardingAddresses"])?;
-    let request = gmail_request_json(auth, "POST", url, address)?;
+    let request = gmail_request_json(http_auth, "POST", url, address)?;
 
     let out = gmail_send(io, request).await?;
 

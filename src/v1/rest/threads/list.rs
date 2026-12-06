@@ -5,8 +5,9 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{
@@ -18,7 +19,7 @@ use crate::v1::{
 /// Query parameters for listing threads (`users.threads.list`).
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GmailThreadsListParams<'a> {
+pub struct GmailThreadListParams<'a> {
     /// Search query filtering threads, using the Gmail search box syntax.
     pub q: Option<&'a str>,
     /// Label ids that returned threads must all carry.
@@ -35,7 +36,7 @@ pub struct GmailThreadsListParams<'a> {
 /// Gmail REST thread listing response (one page of thread summaries).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GmailThreadsListResponse {
+pub struct GmailThreadListResponse {
     /// Thread summaries of the current page.
     #[serde(default)]
     pub threads: Vec<GmailThreadSummary>,
@@ -51,19 +52,19 @@ pub struct GmailThreadsListResponse {
 ///
 /// Sends the `users.threads.list` request from the given query
 /// parameters; `user_id` is the mailbox owner (usually `me`).
-pub async fn gmail_threads_list<V: Yields<HttpSend>>(
+pub async fn gmail_thread_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
-    params: &GmailThreadsListParams<'_>,
-) -> Result<GmailThreadsListResponse, GmailSendError> {
+    params: &GmailThreadListParams<'_>,
+) -> Result<GmailThreadListResponse, GmailSendError> {
     debug!("prepare gmail threads listing");
     trace!("params: {params:?}");
 
     let mut url = gmail_api_url(&["users", user_id, "threads"])?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
 
-    let request = gmail_request(auth, "GET", url)?;
+    let request = gmail_request(http_auth, "GET", url)?;
 
     let out = gmail_send(io, request).await?;
 

@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/get>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     query::to_field_pairs,
@@ -18,7 +19,7 @@ use crate::v1::{
 /// and message format.
 pub async fn gmail_draft_get<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
     format: GmailMessageFormat,
@@ -33,7 +34,7 @@ pub async fn gmail_draft_get<V: Yields<HttpSend>>(
         query.extend_pairs(to_field_pairs("format", &format)?);
     }
 
-    let request = gmail_request(auth, "GET", url)?;
+    let request = gmail_request(http_auth, "GET", url)?;
 
     let out = gmail_send(io, request).await?;
 

@@ -1,5 +1,6 @@
-//! A scripted host for the unit tests: each HTTP request the coroutine
-//! asks is answered with the next canned reply, and kept for the test to
+//! A scripted host for the unit tests, of the shape every HTTP crate of
+//! the family shares: each HTTP request the coroutine asks is answered
+//! with the next canned reply, of the same kind, and kept for the test to
 //! look at.
 
 use core::{future::Future, pin::pin};
@@ -24,12 +25,12 @@ pub(crate) struct Run<T> {
 }
 
 impl<T> Run<T> {
-    /// The requests sent with `HttpSend`, in order.
+    /// The requests sent with `HttpSend` or `HttpStreamOpen`, in order.
     pub fn requests(&self) -> Vec<&HttpRequest> {
         self.asked
             .iter()
             .filter_map(|ask| match ask {
-                HttpYield::Send(params) => Some(&params.request),
+                HttpYield::Send(params) | HttpYield::StreamOpen(params) => Some(&params.request),
                 _ => None,
             })
             .collect()
@@ -39,24 +40,45 @@ impl<T> Run<T> {
     pub fn wire(&self) -> String {
         let requests = self.requests();
         assert_eq!(requests.len(), 1, "expected one request");
-        let bytes = requests[0].to_http_11_vec().expect("serialisable request");
-        String::from_utf8(bytes).expect("UTF-8 request")
+        wire(requests[0])
     }
 }
 
-/// Runs `coroutine` against `replies`, then checks every reply was asked.
+/// Runs `coroutine` against `replies`, each request answered with the next
+/// reply, of its kind, then checks every reply was asked.
+///
+/// A `RedirectDecide` whose next reply is of another kind is answered with
+/// what the coroutine proposed, as io-http's layer answers it, the reply
+/// left for the next request: a test scripts a host's decision with a
+/// `RedirectDecide` reply only when it decides otherwise.
 pub(crate) fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
-    let mut replies = replies.into_iter();
+    let mut replies = replies.into_iter().peekable();
     let mut asked = Vec::new();
 
     let output = loop {
         match pump.resume() {
             PumpState::Yielded { request, answer } => {
-                let reply = match (&request, replies.next()) {
-                    (HttpYield::Send(_), Some(reply @ HttpOutput::Send(_))) => reply,
-                    (ask, _) => panic!("no canned reply for {}", name(ask)),
+                let reply = match (&request, replies.peek()) {
+                    (HttpYield::RedirectDecide(_), Some(HttpOutput::RedirectDecide(_))) => {
+                        replies.next()
+                    }
+                    (HttpYield::RedirectDecide(params), _) => {
+                        Some(HttpOutput::RedirectDecide(params.proposed))
+                    }
+                    _ => replies.next(),
+                };
+
+                let reply = match (&request, reply) {
+                    (HttpYield::Send(_), Some(reply @ HttpOutput::Send(_)))
+                    | (HttpYield::StreamOpen(_), Some(reply @ HttpOutput::StreamOpen(_)))
+                    | (HttpYield::StreamRead(_), Some(reply @ HttpOutput::StreamRead(_)))
+                    | (HttpYield::StreamClose(_), Some(reply @ HttpOutput::StreamClose(_)))
+                    | (HttpYield::RedirectDecide(_), Some(reply @ HttpOutput::RedirectDecide(_))) => {
+                        reply
+                    }
+                    (ask, reply) => panic!("expected {}, got {}", kind(reply.as_ref()), name(ask)),
                 };
 
                 asked.push(request);
@@ -106,11 +128,29 @@ pub(crate) fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Ht
     }
 }
 
+/// The wire bytes of `request`, as HTTP/1.1 writes them.
+pub(crate) fn wire(request: &HttpRequest) -> String {
+    let bytes = request.to_http_11_vec().expect("serialisable request");
+    String::from_utf8(bytes).expect("UTF-8 request")
+}
+
 fn name(ask: &HttpYield) -> String {
     match ask {
-        HttpYield::Send(params) => format!("Send({:?})", params.request.url.path()),
-        HttpYield::StreamOpen(params) => format!("StreamOpen({:?})", params.request.url.path()),
+        HttpYield::Send(params) => format!("Send({:?})", params.request),
+        HttpYield::StreamOpen(params) => format!("StreamOpen({:?})", params.request),
         HttpYield::StreamRead(stream) => format!("StreamRead({stream:?})"),
         HttpYield::StreamClose(stream) => format!("StreamClose({stream:?})"),
+        HttpYield::RedirectDecide(params) => format!("RedirectDecide({params:?})"),
+    }
+}
+
+fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
+    match reply {
+        Some(HttpOutput::Send(_)) => "Send",
+        Some(HttpOutput::StreamOpen(_)) => "StreamOpen",
+        Some(HttpOutput::StreamRead(_)) => "StreamRead",
+        Some(HttpOutput::StreamClose(_)) => "StreamClose",
+        Some(HttpOutput::RedirectDecide(_)) => "RedirectDecide",
+        _ => "nothing",
     }
 }

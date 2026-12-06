@@ -16,9 +16,9 @@ use io_free::{
 use io_gmail::v1::batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch};
 use io_http::{
     coroutine::{Http, HttpOutput, HttpYield},
-    rfc6750::bearer::HttpAuthBearer,
     rfc9110::{response::HttpResponse, status::HttpStatusCode},
 };
+use secrecy::SecretString;
 use libfuzzer_sys::fuzz_target;
 use serde_json::Value;
 
@@ -90,7 +90,7 @@ fuzz_target!(|input: Input| {
         body,
     });
 
-    let auth = HttpAuthBearer::new("token");
+    let auth = SecretString::from("Bearer token");
     let batch = pin!(gmail_batch::<_, Value>(Io::<Http>::new(), &auth, &requests));
     let mut pump = Pump::<Http, _, _>::new(batch, ReadBuffer::new(1, 1));
 

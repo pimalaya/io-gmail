@@ -7,7 +7,7 @@
 
 #[cfg(feature = "client")]
 pub mod batch;
-#[cfg(feature = "std")]
+#[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "client")]
 pub mod history_poll;

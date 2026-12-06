@@ -21,8 +21,8 @@
 //! ([`GmailBatchRequest::get`]), the batched form of a message call such as
 //! `users.messages.get` ([`GmailBatchRequest::message_get`]) or
 //! `users.messages.modify` ([`GmailBatchRequest::message_modify`]), or any
-//! method, path and JSON body. The outer request carries the bearer token;
-//! inner calls inherit it.
+//! method, path and JSON body. The outer request carries the
+//! `Authorization` header value; inner calls inherit it.
 //!
 //! <https://developers.google.com/gmail/api/guides/batch>
 //!
@@ -37,8 +37,10 @@
 //!     client::{GmailClient, GmailClientStd},
 //!     rest::messages::{GmailMessage, GmailMessageFormat},
 //! };
+//! use secrecy::SecretString;
 //!
-//! let mut client = GmailClientStd::new("token", Default::default());
+//! let http_auth = SecretString::from("Bearer token");
+//! let mut client = GmailClientStd::new(http_auth, Default::default());
 //! let ids = ["18c2f0a1b2c3d4e5", "18c2f0a1b2c3d4e6"];
 //! let requests = ids
 //!     .iter()
@@ -73,10 +75,9 @@ use alloc::{
 };
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{
-    coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer, rfc9110::request::HttpRequest,
-};
+use io_http::{coroutine::HttpSend, rfc3986::redact::HttpUrlLog, rfc9110::request::HttpRequest};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use url::{Position, Url};
@@ -90,10 +91,7 @@ use crate::v1::{
         trash::gmail_message_trash_url,
         untrash::gmail_message_untrash_url,
     },
-    send::{
-        GmailApiError, GmailSendError, GmailUrlLog, gmail_authorization, gmail_exchange,
-        parse_delay,
-    },
+    send::{GmailApiError, GmailSendError, gmail_authorization, gmail_exchange, parse_delay},
 };
 
 /// URL of the Gmail batch endpoint, as documented by Google.
@@ -318,7 +316,7 @@ impl GmailBatchResponseError {
 /// anything is asked.
 pub async fn gmail_batch<V, T>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     requests: &[GmailBatchRequest],
 ) -> Result<Vec<GmailBatchResponse<T>>, GmailSendError>
 where
@@ -326,7 +324,7 @@ where
     T: DeserializeOwned,
 {
     let url = Url::parse(GMAIL_BATCH_URL)?;
-    gmail_batch_with_url(io, auth, url, requests).await
+    gmail_batch_with_url(io, http_auth, url, requests).await
 }
 
 /// Same as [`gmail_batch`], against another batch endpoint URL.
@@ -335,7 +333,7 @@ where
 /// same path on another host, or a test server.
 pub async fn gmail_batch_with_url<V, T>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     url: Url,
     requests: &[GmailBatchRequest],
 ) -> Result<Vec<GmailBatchResponse<T>>, GmailSendError>
@@ -344,10 +342,10 @@ where
     T: DeserializeOwned,
 {
     debug!("prepare gmail batch");
-    trace!("url: {}", GmailUrlLog(&url));
+    trace!("url: {}", HttpUrlLog(url.as_str()));
     trace!("requests: {requests:?}");
 
-    let request = gmail_batch_request(auth, url, requests)?;
+    let request = gmail_batch_request(http_auth, url, requests)?;
     let response = gmail_exchange(io, request).await?;
 
     let Some(boundary) = response.header("content-type").and_then(multipart_boundary) else {
@@ -378,7 +376,7 @@ where
 /// io-http writes a single call: Google answers a bodiless `POST` without
 /// one with a 411.
 fn gmail_batch_request(
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     url: Url,
     requests: &[GmailBatchRequest],
 ) -> Result<HttpRequest, GmailSendError> {
@@ -410,7 +408,7 @@ fn gmail_batch_request(
 
     body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
 
-    let authorization = gmail_authorization(auth)?;
+    let authorization = gmail_authorization(http_auth)?;
     let content_type = format!("multipart/mixed; boundary={BOUNDARY}");
 
     let mut request = HttpRequest::get(url)

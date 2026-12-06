@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/trash>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
@@ -17,7 +18,7 @@ use crate::v1::{
 /// Sends the `users.messages.trash` request for the given message id.
 pub async fn gmail_message_trash<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
 ) -> Result<GmailMessage, GmailSendError> {
@@ -25,7 +26,7 @@ pub async fn gmail_message_trash<V: Yields<HttpSend>>(
     trace!("id: {id:?}");
 
     let url = gmail_message_trash_url(user_id, id)?;
-    let request = gmail_request(auth, "POST", url)?;
+    let request = gmail_request(http_auth, "POST", url)?;
 
     let out = gmail_send(io, request).await?;
 

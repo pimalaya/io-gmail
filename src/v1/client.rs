@@ -1,14 +1,15 @@
 //! # Gmail client surfaces
 //!
 //! Two traits and one implementation of them. [`GmailClient`] and
-//! [`GmailClientAsync`] carry the method surface: implement `run`, which
-//! pumps a coroutine over io-http's [`Http`] vocabulary against a
-//! transport, and the accessors to the credential and the mailbox owner,
-//! and inherit every method. [`GmailClientStd`] is the opinionated
-//! blocking implementation: io-http's [`HttpClientStd`], an [`HttpLayer`]
-//! keeping one connection per origin over pimalaya-stream's [`NetHost`],
-//! so that the API (`gmail.googleapis.com`) and the batch endpoint
-//! (`www.googleapis.com`) each keep their own.
+//! [`GmailClientAsync`] carry the method surface (`client` feature, no
+//! std): implement `run`, which pumps a coroutine over io-http's [`Http`]
+//! vocabulary against a transport, and the accessors to the credential
+//! and the mailbox owner, and inherit every method. [`GmailClientStd`]
+//! (`std` feature) is the opinionated blocking implementation: io-http's
+//! [`HttpClientStd`], an [`HttpLayer`] keeping one connection per origin
+//! over pimalaya-stream's [`NetHost`], so that the API
+//! (`gmail.googleapis.com`) and the batch endpoint (`www.googleapis.com`)
+//! each keep their own.
 //!
 //! The crate picks no TLS provider: the application enables one on
 //! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
@@ -19,8 +20,10 @@
 //!
 //! ```rust,no_run
 //! use io_gmail::v1::client::{GmailClient, GmailClientStd};
+//! use secrecy::SecretString;
 //!
-//! let mut client = GmailClientStd::new("token", Default::default());
+//! let http_auth = SecretString::from("Bearer token");
+//! let mut client = GmailClientStd::new(http_auth, Default::default());
 //! let profile = client.profile_get().unwrap();
 //!
 //! println!("email address: {}", profile.email_address);
@@ -28,23 +31,24 @@
 //!
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`HttpLayer`]: io_http::layer::HttpLayer
+//! [`HttpClientStd`]: io_http::client::HttpClientStd
 
-use core::{fmt, future::Future, time::Duration};
+#[cfg(feature = "std")]
+use core::fmt;
+use core::{future::Future, time::Duration};
 
-use alloc::{
-    borrow::ToOwned,
-    boxed::Box,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, boxed::Box, string::String, vec::Vec};
 
 use io_free::io::Io;
+#[cfg(feature = "std")]
+use io_http::client::{HttpClient, HttpClientError, HttpClientStd};
 use io_http::{
-    client::{HttpClient, HttpClientError, HttpClientStd},
-    coroutine::{Http, HttpSendError},
-    rfc6750::bearer::HttpAuthBearer,
+    coroutine::{Http, HttpSendError, http_send_error},
+    rfc9110::request::HttpRequest,
 };
+#[cfg(feature = "std")]
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -93,15 +97,15 @@ use crate::v1::{
         },
         users::{get_profile::*, stop::*, watch::*},
     },
-    send::{GmailApiError, GmailNoResponse, GmailSendError},
+    send::{GmailNoResponse, GmailSendError, gmail_send},
 };
 
 /// The vocabulary token every client method runs with.
 pub const IO: Io<Http> = Io::new();
 
 /// How long a read of [`GmailClientStd`] waits for the server, by
-/// default: 30 s.
-pub const GMAIL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// default: 60 s, as across the family.
+pub const GMAIL_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Errors returned by the client surfaces.
 #[derive(Debug, Error)]
@@ -123,20 +127,6 @@ pub enum GmailClientError {
 }
 
 impl GmailClientError {
-    /// The Gmail exchange error this error comes from, if any, whatever
-    /// the method.
-    pub fn send_error(&self) -> Option<&GmailSendError> {
-        match self {
-            Self::Send(err) | Self::HistoryPoll(GmailHistoryPollError::Send(err)) => Some(err),
-            _ => None,
-        }
-    }
-
-    /// The API error Gmail answered with, if any, whatever the method.
-    pub fn api(&self) -> Option<&GmailApiError> {
-        self.send_error()?.api()
-    }
-
     /// The HTTP exchange failure this error comes from, if any, whatever
     /// the method: the connection could not be opened
     /// ([`HttpSendError::Connect`], no byte of the request written), was
@@ -151,27 +141,14 @@ impl GmailClientError {
     /// `https`, a URL with no host, a head that cannot be serialised),
     /// which fails the same way when sent again.
     ///
-    /// It walks the source chain, so that a caller tells a network failure
-    /// from a refusal without matching every method's error.
+    /// It walks the source chain with io-http's [`http_send_error`], so
+    /// that a caller tells a network failure from a refusal without
+    /// matching every method's error.
     pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        let mut cur: Option<&(dyn core::error::Error + 'static)> = match self {
-            Self::Transport(err) => Some(err.as_ref()),
-            err => Some(err),
-        };
-
-        while let Some(err) = cur {
-            if let Some(err) = err.downcast_ref::<HttpSendError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            if let Some(HttpClientError::Send(err)) = err.downcast_ref::<HttpClientError>() {
-                return (!err.is_refused()).then_some(err);
-            }
-
-            cur = err.source();
+        match self {
+            Self::Transport(err) => http_send_error(err.as_ref()),
+            err => http_send_error(err),
         }
-
-        None
     }
 }
 
@@ -202,20 +179,45 @@ macro_rules! gmail_client_methods {
         /// credential and mailbox owner accessors, and inherit every
         /// method.
         ///
-        /// [`GmailClientStd`] implements it over pimalaya-stream's
-        /// `NetHost`; a caller whose transport is its own (an application
-        /// host, a platform HTTP stack, a JNI upcall bridge, an in-memory
-        /// test double) implements the same few methods, answering
-        /// `HttpSend`, and gets the rest.
+        /// [`GmailClientStd`] (`std` feature) implements it over io-http's
+        /// `HttpClientStd`; a caller whose transport is its own (an
+        /// application host, a platform HTTP stack, a JNI upcall bridge, an
+        /// in-memory test double) implements the same few methods,
+        /// answering [`HttpSend`], and gets the rest.
         ///
         /// [`run`] takes any future, as io-free pumps them: a coroutine of
         /// another vocabulary, or a future that is no coroutine at all,
         /// compiles and panics at its first resume. The methods below run
         /// over [`Http`].
         ///
+        /// The host stamps the network profile: a method asks with the
+        /// default [`NetProfile`], and a host serving several backends sets
+        /// the profile of the one whose coroutine it runs on each request
+        /// before answering it ([`HttpYield::set_profile`]).
+        ///
+        /// The coroutines read with no deadline of their own: [`run`]
+        /// bounds each read, as [`GmailClientStd`] does with the
+        /// `read_timeout` of its `HttpClientStd`, or a server gone silent
+        /// blocks the run for ever.
+        ///
+        /// A host hands a 3xx response back unchanged and never follows it
+        /// itself: every request carries the `Authorization` of
+        /// [`Self::http_auth`], which following would send to an origin
+        /// the coroutine never chose. A platform stack following redirects
+        /// by default must have that turned off. No Gmail method follows a
+        /// redirect: a 3xx fails it with
+        /// [`GmailSendError::UnexpectedRedirect`]. A coroutine for which a
+        /// redirect belongs to the protocol would ask io-http's
+        /// [`HttpRedirectDecide`] first, which the host answers to decide;
+        /// none here does.
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
+        /// [`HttpSend`]: io_http::coroutine::HttpSend
+        /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
+        /// [`NetProfile`]: io_free::net::NetProfile
         pub trait GmailClient {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -224,8 +226,9 @@ macro_rules! gmail_client_methods {
                 F: Future<Output = Result<T, E>>,
                 GmailClientError: From<E>;
 
-            /// The bearer credential every request carries.
-            fn auth(&self) -> &HttpAuthBearer;
+            /// The `Authorization` header value every request carries
+            /// (`Bearer <token>`).
+            fn http_auth(&self) -> &SecretString;
 
             /// The owner of the mailbox the requests target (usually
             /// `me`).
@@ -233,8 +236,8 @@ macro_rules! gmail_client_methods {
 
             /// A copy of the credential and of the mailbox owner, for a
             /// coroutine to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> (HttpAuthBearer, String) {
-                (self.auth().clone(), self.user_id().to_owned())
+            fn context(&self) -> (SecretString, String) {
+                (self.http_auth().clone(), self.user_id().to_owned())
             }
 
             /// Sends `requests` in one batch ([`gmail_batch`]), each answer
@@ -243,8 +246,20 @@ macro_rules! gmail_client_methods {
                 &mut self,
                 requests: &[GmailBatchRequest],
             ) -> Result<Vec<GmailBatchResponse<T>>, GmailClientError> {
-                let auth = self.auth().clone();
+                let auth = self.http_auth().clone();
                 self.run(gmail_batch(IO, &auth, requests))
+            }
+
+            /// Sends `request` as it is ([`gmail_send`]) and parses the 2xx
+            /// body into `T`: the passthrough, for a request the methods
+            /// below do not cover. Build it with
+            /// [`gmail_request`](crate::v1::send::gmail_request) and
+            /// [`Self::http_auth`].
+            fn raw<T: DeserializeOwned>(
+                &mut self,
+                request: HttpRequest,
+            ) -> Result<T, GmailClientError> {
+                self.run(gmail_send(IO, request))
             }
 
             /// Runs one history poll round over `mailbox`
@@ -289,7 +304,13 @@ macro_rules! gmail_client_methods {
         /// bound: a blocking call returns a value, and requiring `Send`
         /// there would exclude a client built on a thread-affine handle.
         ///
+        /// What [`GmailClient`] says of the profile, of the read deadline
+        /// and of redirects holds here: a host stamps the profile
+        /// ([`HttpYield::set_profile`]), bounds each read, and hands a 3xx
+        /// response back unchanged, never following it.
+        ///
         /// [`run`]: Self::run
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
         pub trait GmailClientAsync: Send {
             /// Runs a coroutine over [`Http`] to completion, answering its
             /// requests against the transport.
@@ -303,8 +324,9 @@ macro_rules! gmail_client_methods {
                 E: Send,
                 GmailClientError: From<E>;
 
-            /// The bearer credential every request carries.
-            fn auth(&self) -> &HttpAuthBearer;
+            /// The `Authorization` header value every request carries
+            /// (`Bearer <token>`).
+            fn http_auth(&self) -> &SecretString;
 
             /// The owner of the mailbox the requests target (usually
             /// `me`).
@@ -312,8 +334,8 @@ macro_rules! gmail_client_methods {
 
             /// A copy of the credential and of the mailbox owner, for a
             /// coroutine to borrow while [`Self::run`] borrows the client.
-            fn context(&self) -> (HttpAuthBearer, String) {
-                (self.auth().clone(), self.user_id().to_owned())
+            fn context(&self) -> (SecretString, String) {
+                (self.http_auth().clone(), self.user_id().to_owned())
             }
 
             /// Sends `requests` in one batch ([`gmail_batch`]), each answer
@@ -323,12 +345,21 @@ macro_rules! gmail_client_methods {
                 requests: &[GmailBatchRequest],
             ) -> impl Future<Output = Result<Vec<GmailBatchResponse<T>>, GmailClientError>> + Send
             {
-                let auth = self.auth().clone();
+                let auth = self.http_auth().clone();
 
                 async move {
                     let coroutine = async move { gmail_batch(IO, &auth, requests).await };
                     self.run(coroutine).await
                 }
+            }
+
+            /// Sends `request` as it is ([`gmail_send`]) and parses the 2xx
+            /// body into `T`: the passthrough.
+            fn raw<T: DeserializeOwned + Send>(
+                &mut self,
+                request: HttpRequest,
+            ) -> impl Future<Output = Result<T, GmailClientError>> + Send {
+                async move { self.run(gmail_send(IO, request)).await }
             }
 
             /// Runs one history poll round over `mailbox`
@@ -397,9 +428,9 @@ gmail_client_methods! {
         gmail_history_list(IO, auth, user_id, params)
     }
 
-    /// Lists the labels (`users.labels.list`, [`gmail_labels_list`]).
-    fn labels_list() -> GmailLabelsListResponse {
-        gmail_labels_list(IO, auth, user_id)
+    /// Lists the labels (`users.labels.list`, [`gmail_label_list`]).
+    fn label_list() -> GmailLabelListResponse {
+        gmail_label_list(IO, auth, user_id)
     }
 
     /// Gets a label (`users.labels.get`, [`gmail_label_get`]).
@@ -428,9 +459,9 @@ gmail_client_methods! {
     }
 
     /// Lists message ids (`users.messages.list`,
-    /// [`gmail_messages_list`]).
-    fn messages_list(params: &GmailMessagesListParams<'_>) -> GmailMessagesListResponse {
-        gmail_messages_list(IO, auth, user_id, params)
+    /// [`gmail_message_list`]).
+    fn message_list(params: &GmailMessageListParams<'_>) -> GmailMessageListResponse {
+        gmail_message_list(IO, auth, user_id, params)
     }
 
     /// Gets a message (`users.messages.get`, [`gmail_message_get`]).
@@ -492,19 +523,19 @@ gmail_client_methods! {
     }
 
     /// Permanently deletes messages (`users.messages.batchDelete`,
-    /// [`gmail_messages_batch_delete`]).
-    fn messages_batch_delete(ids: &[String]) -> GmailNoResponse {
-        gmail_messages_batch_delete(IO, auth, user_id, ids)
+    /// [`gmail_message_batch_delete`]).
+    fn message_batch_delete(ids: &[String]) -> GmailNoResponse {
+        gmail_message_batch_delete(IO, auth, user_id, ids)
     }
 
     /// Adds and removes labels on messages (`users.messages.batchModify`,
-    /// [`gmail_messages_batch_modify`]).
-    fn messages_batch_modify(
+    /// [`gmail_message_batch_modify`]).
+    fn message_batch_modify(
         ids: &[String],
         add_label_ids: &[String],
         remove_label_ids: &[String],
     ) -> GmailNoResponse {
-        gmail_messages_batch_modify(IO, auth, user_id, ids, add_label_ids, remove_label_ids)
+        gmail_message_batch_modify(IO, auth, user_id, ids, add_label_ids, remove_label_ids)
     }
 
     /// Gets an attachment (`users.messages.attachments.get`,
@@ -513,9 +544,9 @@ gmail_client_methods! {
         gmail_attachment_get(IO, auth, user_id, message_id, id)
     }
 
-    /// Lists the threads (`users.threads.list`, [`gmail_threads_list`]).
-    fn threads_list(params: &GmailThreadsListParams<'_>) -> GmailThreadsListResponse {
-        gmail_threads_list(IO, auth, user_id, params)
+    /// Lists the threads (`users.threads.list`, [`gmail_thread_list`]).
+    fn thread_list(params: &GmailThreadListParams<'_>) -> GmailThreadListResponse {
+        gmail_thread_list(IO, auth, user_id, params)
     }
 
     /// Gets a thread (`users.threads.get`, [`gmail_thread_get`]).
@@ -555,9 +586,9 @@ gmail_client_methods! {
         gmail_thread_delete(IO, auth, user_id, id)
     }
 
-    /// Lists the drafts (`users.drafts.list`, [`gmail_drafts_list`]).
-    fn drafts_list(params: &GmailDraftsListParams<'_>) -> GmailDraftsListResponse {
-        gmail_drafts_list(IO, auth, user_id, params)
+    /// Lists the drafts (`users.drafts.list`, [`gmail_draft_list`]).
+    fn draft_list(params: &GmailDraftListParams<'_>) -> GmailDraftListResponse {
+        gmail_draft_list(IO, auth, user_id, params)
     }
 
     /// Gets a draft (`users.drafts.get`, [`gmail_draft_get`]).
@@ -647,9 +678,9 @@ gmail_client_methods! {
     }
 
     /// Lists the filters (`users.settings.filters.list`,
-    /// [`gmail_filters_list`]).
-    fn filters_list() -> GmailFiltersListResponse {
-        gmail_filters_list(IO, auth, user_id)
+    /// [`gmail_filter_list`]).
+    fn filter_list() -> GmailFilterListResponse {
+        gmail_filter_list(IO, auth, user_id)
     }
 
     /// Gets a filter (`users.settings.filters.get`, [`gmail_filter_get`]).
@@ -670,9 +701,9 @@ gmail_client_methods! {
     }
 
     /// Lists the delegates (`users.settings.delegates.list`,
-    /// [`gmail_delegates_list`]).
-    fn delegates_list() -> GmailDelegatesListResponse {
-        gmail_delegates_list(IO, auth, user_id)
+    /// [`gmail_delegate_list`]).
+    fn delegate_list() -> GmailDelegateListResponse {
+        gmail_delegate_list(IO, auth, user_id)
     }
 
     /// Gets a delegate (`users.settings.delegates.get`,
@@ -695,9 +726,9 @@ gmail_client_methods! {
 
     /// Lists the forwarding addresses
     /// (`users.settings.forwardingAddresses.list`,
-    /// [`gmail_forwarding_addresses_list`]).
-    fn forwarding_addresses_list() -> GmailForwardingAddressesListResponse {
-        gmail_forwarding_addresses_list(IO, auth, user_id)
+    /// [`gmail_forwarding_address_list`]).
+    fn forwarding_address_list() -> GmailForwardingAddressListResponse {
+        gmail_forwarding_address_list(IO, auth, user_id)
     }
 
     /// Gets a forwarding address
@@ -764,16 +795,18 @@ gmail_client_methods! {
     }
 }
 
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 /// Optional settings for [`GmailClientStd`].
 ///
 /// The default uses the TLS backend default, resolves the proxy from the
 /// environment, targets the mailbox `me` and waits [`GMAIL_READ_TIMEOUT`]
 /// for a read.
 #[derive(Clone, Debug)]
-pub struct GmailClientStdConnectOptions {
-    /// How `https` connections are secured. ALPN comes from
-    /// `tls.rustls.alpn` (see [`GmailClientStd::default_alpn`]); an empty
-    /// vec skips ALPN.
+pub struct GmailClientStdOptions {
+    /// How `https` connections are secured. A non-empty `tls.rustls.alpn`
+    /// replaces the ALPN protocols offered; empty, the default, offers
+    /// [`GmailClientStd::default_alpn`] (`http/1.1`).
     pub tls: Tls,
     /// How the connections reach the API: [`Proxy::System`] resolves it
     /// from the environment, [`Proxy::None`] connects directly.
@@ -785,7 +818,8 @@ pub struct GmailClientStdConnectOptions {
     pub read_timeout: Option<Duration>,
 }
 
-impl Default for GmailClientStdConnectOptions {
+#[cfg(feature = "std")]
+impl Default for GmailClientStdOptions {
     fn default() -> Self {
         Self {
             tls: Tls::default(),
@@ -796,6 +830,8 @@ impl Default for GmailClientStdConnectOptions {
     }
 }
 
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 /// Std-blocking Gmail client: io-http's [`HttpClientStd`], keeping one
 /// connection per origin, plus the credential and the mailbox owner.
 ///
@@ -803,13 +839,14 @@ impl Default for GmailClientStdConnectOptions {
 /// the requests need them.
 pub struct GmailClientStd {
     http: HttpClientStd,
-    /// The OAuth 2.0 bearer credential added to every request, to
-    /// replace before it expires.
-    pub auth: HttpAuthBearer,
+    /// The `Authorization` header value added to every request
+    /// (`Bearer <token>`), to replace before the token expires.
+    pub http_auth: SecretString,
     /// Owner of the mailbox the requests target (usually `me`).
     pub user_id: String,
 }
 
+#[cfg(feature = "std")]
 impl GmailClient for GmailClientStd {
     fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
     where
@@ -824,8 +861,8 @@ impl GmailClient for GmailClientStd {
         }
     }
 
-    fn auth(&self) -> &HttpAuthBearer {
-        &self.auth
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
     }
 
     fn user_id(&self) -> &str {
@@ -833,12 +870,14 @@ impl GmailClient for GmailClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl GmailClientStd {
-    /// Builds a client sending the bearer `token` with every request, its
+    /// Builds a client sending `http_auth`, the whole `Authorization`
+    /// header value (`Bearer <token>`), with every request, its
     /// connections opened with the TLS and the proxy of `opts` as the
     /// requests need them.
-    pub fn new(token: impl ToString, opts: GmailClientStdConnectOptions) -> Self {
-        let GmailClientStdConnectOptions {
+    pub fn new(http_auth: SecretString, opts: GmailClientStdOptions) -> Self {
+        let GmailClientStdOptions {
             tls,
             proxy,
             user_id,
@@ -847,12 +886,15 @@ impl GmailClientStd {
 
         let alpn = tls.rustls.alpn.clone();
         let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
-        http.layer().alpn = alpn;
         http.read_timeout = read_timeout;
+
+        if !alpn.is_empty() {
+            http.layer().alpn = alpn;
+        }
 
         Self {
             http,
-            auth: HttpAuthBearer::new(token.to_string()),
+            http_auth,
             user_id,
         }
     }
@@ -869,10 +911,11 @@ impl GmailClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for GmailClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GmailClientStd")
-            .field("auth", &self.auth)
+            .field("http_auth", &self.http_auth)
             .field("user_id", &self.user_id)
             .finish_non_exhaustive()
     }
@@ -888,9 +931,10 @@ mod tests {
     use io_http::{
         client::HttpClientError,
         coroutine::{HttpOutput, HttpSendError},
-        rfc6750::bearer::HttpAuthBearer,
         rfc9112::send::Http11SendError,
     };
+
+    use secrecy::SecretString;
 
     use crate::{
         script::*,
@@ -908,7 +952,7 @@ mod tests {
     struct Scripted {
         replies: Vec<HttpOutput<'static>>,
         lines: Vec<String>,
-        auth: HttpAuthBearer,
+        http_auth: SecretString,
     }
 
     impl Scripted {
@@ -916,7 +960,7 @@ mod tests {
             Self {
                 replies,
                 lines: Vec::new(),
-                auth: HttpAuthBearer::new("fake-token"),
+                http_auth: SecretString::from("Bearer fake-token"),
             }
         }
     }
@@ -938,8 +982,8 @@ mod tests {
             Ok(run.output?)
         }
 
-        fn auth(&self) -> &HttpAuthBearer {
-            &self.auth
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
         }
 
         fn user_id(&self) -> &str {
@@ -962,7 +1006,7 @@ mod tests {
 
     /// An async client whose transport is never reached.
     struct Detached {
-        auth: HttpAuthBearer,
+        http_auth: SecretString,
     }
 
     impl GmailClientAsync for Detached {
@@ -978,8 +1022,8 @@ mod tests {
             Err(GmailClientError::Send(err))
         }
 
-        fn auth(&self) -> &HttpAuthBearer {
-            &self.auth
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
         }
 
         fn user_id(&self) -> &str {
@@ -993,12 +1037,12 @@ mod tests {
     #[test]
     fn async_methods_are_send() {
         let mut client = Detached {
-            auth: HttpAuthBearer::new("fake-token"),
+            http_auth: SecretString::from("Bearer fake-token"),
         };
         let requests: [GmailBatchRequest; 0] = [];
 
         assert_send(client.profile_get());
-        assert_send(client.messages_list(&Default::default()));
+        assert_send(client.message_list(&Default::default()));
         assert_send(client.message_get("m1", GmailMessageFormat::Raw, &["Subject"]));
         assert_send(client.batch::<serde_json::Value>(&requests));
         assert_send(client.history_poll("INBOX", Some("100")));
@@ -1010,7 +1054,7 @@ mod tests {
     fn http_send_error_tells_the_network_from_a_refusal() {
         let connect = fail(HttpSendError::Connect(NetError::TimedOut));
         let mut client = Scripted::new(vec![connect]);
-        let err = client.labels_list().unwrap_err();
+        let err = client.label_list().unwrap_err();
         assert!(
             matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
             "{err:?}"
@@ -1041,9 +1085,12 @@ mod tests {
         );
 
         let mut client = Scripted::new(vec![send(403, b"")]);
-        let err = client.labels_list().unwrap_err();
+        let err = client.label_list().unwrap_err();
         assert!(err.http_send_error().is_none(), "{err:?}");
-        assert_eq!(err.api().map(|err| err.status), Some(403));
+        assert!(
+            matches!(&err, GmailClientError::Send(err) if err.api().map(|err| err.status) == Some(403)),
+            "{err:?}"
+        );
 
         let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
         let err = GmailClientError::Transport(Box::new(transport));
@@ -1051,5 +1098,39 @@ mod tests {
             err.http_send_error(),
             Some(HttpSendError::Net(NetError::Interrupted))
         ));
+    }
+
+    /// The passthrough sends the request as it is, its credential the one
+    /// the caller put in it.
+    #[test]
+    fn raw_sends_the_request_as_it_is() {
+        use crate::v1::send::{gmail_api_url, gmail_request};
+
+        let mut client = Scripted::new(vec![ok(br#"{"labels":[]}"#)]);
+        let url = gmail_api_url(&["users", "me", "labels"]).unwrap();
+        let request = gmail_request(client.http_auth(), "GET", url).unwrap();
+        let labels: serde_json::Value = client.raw(request).unwrap();
+
+        assert_eq!(labels, serde_json::json!({ "labels": [] }));
+        assert_eq!(client.lines, ["GET /gmail/v1/users/me/labels HTTP/1.1"]);
+    }
+
+    /// The std client offers `http/1.1` through ALPN unless the options
+    /// name protocols of their own, which replace it.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_offers_http11_unless_the_options_name_protocols() {
+        use alloc::string::ToString;
+
+        use crate::v1::client::{GmailClientStd, GmailClientStdOptions};
+
+        let auth = SecretString::from("Bearer t");
+        let mut client = GmailClientStd::new(auth.clone(), Default::default());
+        assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+
+        let mut opts = GmailClientStdOptions::default();
+        opts.tls.rustls.alpn = vec!["h2".to_string()];
+        let mut client = GmailClientStd::new(auth, opts);
+        assert_eq!(client.http().layer().alpn, ["h2"]);
     }
 }

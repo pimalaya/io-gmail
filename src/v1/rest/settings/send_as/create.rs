@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/create>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     rest::settings::send_as::GmailSendAs,
@@ -17,7 +18,7 @@ use crate::v1::{
 /// Sends the `users.settings.sendAs.create` request for the given alias.
 pub async fn gmail_send_as_create<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     send_as: &GmailSendAs,
 ) -> Result<GmailSendAs, GmailSendError> {
@@ -25,7 +26,7 @@ pub async fn gmail_send_as_create<V: Yields<HttpSend>>(
     trace!("send_as: {send_as:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "sendAs"])?;
-    let request = gmail_request_json(auth, "POST", url, send_as)?;
+    let request = gmail_request_json(http_auth, "POST", url, send_as)?;
 
     let out = gmail_send(io, request).await?;
 

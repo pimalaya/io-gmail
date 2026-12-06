@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters/get>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     rest::settings::filters::GmailFilter,
@@ -18,7 +19,7 @@ use crate::v1::{
 /// id.
 pub async fn gmail_filter_get<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     id: &str,
 ) -> Result<GmailFilter, GmailSendError> {
@@ -26,7 +27,7 @@ pub async fn gmail_filter_get<V: Yields<HttpSend>>(
     trace!("id: {id:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "filters", id])?;
-    let request = gmail_request(auth, "GET", url)?;
+    let request = gmail_request(http_auth, "GET", url)?;
 
     let out = gmail_send(io, request).await?;
 

@@ -5,8 +5,9 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send};
@@ -53,7 +54,7 @@ pub struct GmailWatchResponse {
 /// Sends the `users.watch` request from the given [`GmailWatchRequest`].
 pub async fn gmail_watch<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     request: &GmailWatchRequest,
 ) -> Result<GmailWatchResponse, GmailSendError> {
@@ -61,7 +62,7 @@ pub async fn gmail_watch<V: Yields<HttpSend>>(
     trace!("request: {request:?}");
 
     let url = gmail_api_url(&["users", user_id, "watch"])?;
-    let request = gmail_request_json(auth, "POST", url, request)?;
+    let request = gmail_request_json(http_auth, "POST", url, request)?;
 
     let out = gmail_send(io, request).await?;
 

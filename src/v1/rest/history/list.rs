@@ -5,8 +5,9 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{
@@ -52,7 +53,7 @@ pub struct GmailHistoryListResponse {
 /// [`GmailHistoryListParams`].
 pub async fn gmail_history_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     params: &GmailHistoryListParams<'_>,
 ) -> Result<GmailHistoryListResponse, GmailSendError> {
@@ -62,7 +63,7 @@ pub async fn gmail_history_list<V: Yields<HttpSend>>(
     let mut url = gmail_api_url(&["users", user_id, "history"])?;
     url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
 
-    let request = gmail_request(auth, "GET", url)?;
+    let request = gmail_request(http_auth, "GET", url)?;
 
     let out = gmail_send(io, request).await?;
 

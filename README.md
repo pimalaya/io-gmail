@@ -25,8 +25,8 @@ This library is composed of 2 feature-gated layers:
 - **Full Gmail REST API v1 surface**: labels, messages, drafts, threads, history, settings and push notification management (see [API coverage](#api-coverage)).
 - **Batching**: up to 100 read calls in one HTTP request (Google advises 50 or fewer for Gmail), each answer matched back to its call with its own result, so throttled calls are retried alone and gone messages dropped.
 - **Poll-based mailbox watching**: one round of a watch built on the history API, giving the next history cursor with one Gmail-native diff, or the current cursor when the one given expired; the caller waits between rounds.
-- **Bearer-token authentication**: requests carry the OAuth 2.0 access token you provide; minting and refreshing it stays under your control.
-- **Client**: a trait pair exposing one method per Gmail REST method over any transport, and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
+- **Client**: a trait pair exposing one method per Gmail REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Gmail is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gmail/latest/features).

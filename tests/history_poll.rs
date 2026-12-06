@@ -8,14 +8,15 @@ use io_gmail::v1::history_poll::{
     GMAIL_HISTORY_POLL_MAX_PAGES, GmailHistoryPollError, GmailHistoryPollEvent, gmail_history_poll,
 };
 use io_http::{
-    rfc6750::bearer::HttpAuthBearer,
+    coroutine::HttpOutput,
     rfc9110::{request::HttpRequest, response::HttpResponse},
 };
+use secrecy::SecretString;
 
 use common::{IO, Run, json, refused, script, wire};
 
-fn auth() -> HttpAuthBearer {
-    HttpAuthBearer::new("fake-token")
+fn auth() -> SecretString {
+    SecretString::from("Bearer fake-token")
 }
 
 /// Runs one round over `INBOX` from `history_id` against `responses`.
@@ -24,9 +25,13 @@ fn round(
     responses: Vec<HttpResponse>,
 ) -> Run<Result<GmailHistoryPollEvent, GmailHistoryPollError>> {
     let auth = auth();
+    let replies = responses
+        .into_iter()
+        .map(|r| HttpOutput::Send(Ok(r)))
+        .collect();
     script(
         gmail_history_poll(IO, &auth, "me", "INBOX", history_id),
-        responses,
+        replies,
     )
 }
 
@@ -70,15 +75,15 @@ fn message(id: &str) -> HttpResponse {
 }
 
 /// The request line of the `i`th of `requests`.
-fn line(requests: &[HttpRequest], i: usize) -> String {
-    let wire = wire(&requests[i]);
+fn line(requests: &[&HttpRequest], i: usize) -> String {
+    let wire = wire(requests[i]);
     wire.lines().next().unwrap().to_owned()
 }
 
 #[test]
 fn starts_from_the_profile() {
     let run = round(None, vec![profile("100")]);
-    let event = run.output.unwrap();
+    let event = run.output.as_ref().unwrap();
 
     assert!(
         matches!(&event, GmailHistoryPollEvent::Started(history_id) if history_id == "100"),
@@ -86,7 +91,7 @@ fn starts_from_the_profile() {
     );
     assert_eq!(event.history_id(), "100");
     assert_eq!(
-        line(&run.requests, 0),
+        line(&run.requests(), 0),
         "GET /gmail/v1/users/me/profile HTTP/1.1"
     );
 }
@@ -97,17 +102,17 @@ fn reports_an_expired_cursor() {
     let cursor = run.output.unwrap().history_id().to_owned();
 
     let run = round(Some(&cursor), vec![error(404), profile("300")]);
-    let event = run.output.unwrap();
+    let event = run.output.as_ref().unwrap();
 
     assert!(
         matches!(&event, GmailHistoryPollEvent::Expired(history_id) if history_id == "300"),
         "got: {event:?}"
     );
     assert_eq!(event.history_id(), "300");
-    assert_eq!(run.requests.len(), 2);
-    assert!(line(&run.requests, 0).contains("startHistoryId=100"));
+    assert_eq!(run.requests().len(), 2);
+    assert!(line(&run.requests(), 0).contains("startHistoryId=100"));
     assert_eq!(
-        line(&run.requests, 1),
+        line(&run.requests(), 1),
         "GET /gmail/v1/users/me/profile HTTP/1.1"
     );
 }
@@ -117,7 +122,7 @@ fn skips_a_message_gone_since_it_was_listed() {
     let responses = vec![added(&["m1", "m2"], "200"), error(404), message("m2")];
     let run = round(Some("100"), responses);
 
-    let Ok(GmailHistoryPollEvent::Diff(diff)) = run.output else {
+    let Ok(GmailHistoryPollEvent::Diff(diff)) = &run.output else {
         panic!("the round reported no diff: {:?}", run.output);
     };
 
@@ -125,7 +130,7 @@ fn skips_a_message_gone_since_it_was_listed() {
     assert_eq!(diff.added.len(), 1);
     assert_eq!(diff.added[0].id, "m2");
     assert!(
-        line(&run.requests, 1).starts_with("GET /gmail/v1/users/me/messages/m1?format=METADATA ")
+        line(&run.requests(), 1).starts_with("GET /gmail/v1/users/me/messages/m1?format=METADATA ")
     );
 }
 
@@ -139,7 +144,7 @@ fn stops_on_a_failed_message_fetch() {
     };
 
     assert!(err.is_rate_limited());
-    assert_eq!(run.requests.len(), 2);
+    assert_eq!(run.requests().len(), 2);
 }
 
 #[test]
@@ -151,7 +156,7 @@ fn stops_on_a_profile_without_history_id() {
         "got: {:?}",
         run.output
     );
-    assert_eq!(run.requests.len(), 1);
+    assert_eq!(run.requests().len(), 1);
 }
 
 #[test]
@@ -163,7 +168,7 @@ fn stops_on_a_repeated_page_token() {
         "got: {:?}",
         run.output
     );
-    assert_eq!(run.requests.len(), 2);
+    assert_eq!(run.requests().len(), 2);
 }
 
 #[test]
@@ -176,7 +181,7 @@ fn stops_past_the_page_limit() {
         "got: {:?}",
         run.output
     );
-    assert_eq!(run.requests.len(), GMAIL_HISTORY_POLL_MAX_PAGES);
+    assert_eq!(run.requests().len(), GMAIL_HISTORY_POLL_MAX_PAGES);
 }
 
 #[test]
@@ -188,9 +193,9 @@ fn resumes_from_a_stored_cursor() {
     };
 
     assert_eq!(diff.history_id, "200");
-    assert_eq!(run.requests.len(), 1);
+    assert_eq!(run.requests().len(), 1);
     assert_eq!(
-        line(&run.requests, 0),
+        line(&run.requests(), 0),
         "GET /gmail/v1/users/me/history?startHistoryId=100&labelId=INBOX HTTP/1.1"
     );
 }
@@ -224,13 +229,13 @@ fn takes_a_new_token_between_ticks() {
     let run = round(Some("100"), vec![added(&[], "200")]);
     let cursor = run.output.unwrap().history_id().to_owned();
 
-    let auth = HttpAuthBearer::new("next-token");
+    let auth = SecretString::from("Bearer next-token");
     let coroutine = gmail_history_poll(IO, &auth, "me", "INBOX", Some(&cursor));
-    let run = script(coroutine, vec![added(&[], "300")]);
+    let run = script(coroutine, vec![HttpOutput::Send(Ok(added(&[], "300")))]);
 
     assert!(matches!(run.output, Ok(GmailHistoryPollEvent::Diff(_))));
 
-    let request = wire(&run.requests[0]).to_ascii_lowercase();
+    let request = wire(run.requests()[0]).to_ascii_lowercase();
     assert!(request.contains("starthistoryid=200"), "got: {request}");
     assert!(
         request.contains("authorization: bearer next-token\r\n"),

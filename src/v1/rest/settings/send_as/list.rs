@@ -5,8 +5,9 @@
 use alloc::vec::Vec;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{
@@ -29,14 +30,14 @@ pub struct GmailSendAsListResponse {
 /// Sends the `users.settings.sendAs.list` request for the given user.
 pub async fn gmail_send_as_list<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
 ) -> Result<GmailSendAsListResponse, GmailSendError> {
     debug!("prepare gmail send-as aliases listing");
     trace!("user_id: {user_id:?}");
 
     let url = gmail_api_url(&["users", user_id, "settings", "sendAs"])?;
-    let request = gmail_request(auth, "GET", url)?;
+    let request = gmail_request(http_auth, "GET", url)?;
 
     let out = gmail_send(io, request).await?;
 

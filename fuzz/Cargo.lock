@@ -209,6 +209,7 @@ dependencies = [
  "io-free",
  "io-http",
  "log",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror",
@@ -224,13 +225,14 @@ dependencies = [
  "io-gmail",
  "io-http",
  "libfuzzer-sys",
+ "secrecy",
  "serde_json",
 ]
 
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#54647cf22f7359fbfe755bec9d70a245b2e4c9ed"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#910c3087c06fd9fa5dd14f37c9c1259556483f4c"
 dependencies = [
  "base64-codec",
  "httparse",

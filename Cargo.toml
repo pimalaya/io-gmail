@@ -18,9 +18,39 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:serde_json", "dep:url"]
+client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy", "dep:serde_json", "dep:url"]
 std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 schemars = ["dep:schemars"]
+
+[[test]]
+name = "batch"
+path = "tests/batch.rs"
+required-features = ["client"]
+
+[[test]]
+name = "common"
+path = "tests/common.rs"
+required-features = ["client"]
+
+[[test]]
+name = "coroutines"
+path = "tests/coroutines.rs"
+required-features = ["client"]
+
+[[test]]
+name = "gmail"
+path = "tests/gmail.rs"
+required-features = ["std"]
+
+[[test]]
+name = "history_poll"
+path = "tests/history_poll.rs"
+required-features = ["client"]
+
+[[test]]
+name = "memory"
+path = "tests/memory.rs"
+required-features = ["client"]
 
 [dev-dependencies]
 env_logger = "0.11"
@@ -38,6 +68,7 @@ io-http = { version = "0.9", default-features = false, optional = true }
 log = { version = "0.4", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
 schemars = { version = "1", optional = true, default-features = false, features = ["derive"] }
+secrecy = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"], optional = true }
 thiserror = { version = "2", default-features = false }

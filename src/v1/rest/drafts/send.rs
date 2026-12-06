@@ -3,8 +3,9 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/send>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::{coroutine::HttpSend, rfc6750::bearer::HttpAuthBearer};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
 use crate::v1::{
     rest::{drafts::GmailDraft, messages::GmailMessageId},
@@ -16,7 +17,7 @@ use crate::v1::{
 /// Sends the `users.drafts.send` request wrapping the given draft.
 pub async fn gmail_draft_send<V: Yields<HttpSend>>(
     io: Io<V>,
-    auth: &HttpAuthBearer,
+    http_auth: &SecretString,
     user_id: &str,
     draft: &GmailDraft,
 ) -> Result<GmailMessageId, GmailSendError> {
@@ -24,7 +25,7 @@ pub async fn gmail_draft_send<V: Yields<HttpSend>>(
     trace!("draft: {draft:?}");
 
     let url = gmail_api_url(&["users", user_id, "drafts", "send"])?;
-    let request = gmail_request_json(auth, "POST", url, draft)?;
+    let request = gmail_request_json(http_auth, "POST", url, draft)?;
 
     let out = gmail_send(io, request).await?;
 

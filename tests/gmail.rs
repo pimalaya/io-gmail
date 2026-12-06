@@ -50,18 +50,18 @@ use std::{
 };
 
 use io_gmail::v1::{
-    client::{GmailClient, GmailClientStd, GmailClientStdConnectOptions},
+    client::{GmailClient, GmailClientStd, GmailClientStdOptions},
     history_poll::GmailHistoryPollEvent,
     rest::{
-        drafts::{GmailDraft, list::GmailDraftsListParams},
+        drafts::{GmailDraft, list::GmailDraftListParams},
         history::{GmailHistoryType, list::GmailHistoryListParams},
         labels::{GmailLabel, GmailLabelListVisibility},
         messages::{
             GmailInternalDateSource, GmailMessage, GmailMessageFormat, GmailMessageId,
             GmailMessageListVisibility, GmailMessagePayload, decode_raw, encode_raw,
-            import::GmailMessageImportParams, list::GmailMessagesListParams,
+            import::GmailMessageImportParams, list::GmailMessageListParams,
         },
-        threads::list::GmailThreadsListParams,
+        threads::list::GmailThreadListParams,
     },
 };
 use io_oauth::{
@@ -72,7 +72,7 @@ use io_oauth::{
     },
 };
 use pimalaya_stream::net::NetHost;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
 
@@ -188,7 +188,7 @@ fn profile(client: &mut GmailClientStd) -> String {
 /// Creates, reads, renames and patches the test label, and returns its
 /// id.
 fn labels(client: &mut GmailClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
-    let labels = client.labels_list().expect("labels list");
+    let labels = client.label_list().expect("labels list");
     assert!(
         labels.labels.iter().any(|label| label.id == "INBOX"),
         "labels list should contain the INBOX system label"
@@ -295,7 +295,7 @@ fn messages(
     );
 
     let listed = client
-        .messages_list(&GmailMessagesListParams {
+        .message_list(&GmailMessageListParams {
             q: Some("subject:io-gmail"),
             max_results: Some(10),
             include_spam_trash: true,
@@ -344,7 +344,7 @@ fn threads(
         .expect("thread modify add");
 
     let listed = client
-        .threads_list(&GmailThreadsListParams {
+        .thread_list(&GmailThreadListParams {
             label_ids: &label_ids,
             max_results: Some(10),
             ..Default::default()
@@ -479,7 +479,7 @@ fn insert_and_import(
 
     let ids = [inserted.clone(), imported.clone()];
     client
-        .messages_batch_modify(&ids, &[label_id.to_owned()], &[])
+        .message_batch_modify(&ids, &[label_id.to_owned()], &[])
         .expect("messages batch modify");
 
     for id in &ids {
@@ -496,7 +496,7 @@ fn insert_and_import(
     leftovers.forget_message(&inserted);
 
     client
-        .messages_batch_delete(slice::from_ref(&imported))
+        .message_batch_delete(slice::from_ref(&imported))
         .expect("messages batch delete");
     leftovers.forget_message(&imported);
 }
@@ -601,7 +601,7 @@ fn drafts(client: &mut GmailClientStd, email: &str, tag: &str, leftovers: &mut L
     assert!(raw.contains(&subject), "the draft keeps its subject");
 
     let listed = client
-        .drafts_list(&GmailDraftsListParams {
+        .draft_list(&GmailDraftListParams {
             max_results: Some(100),
             ..Default::default()
         })
@@ -674,12 +674,13 @@ impl Leftovers {
 fn connect() -> GmailClientStd {
     env_logger::try_init().ok();
 
-    let options = GmailClientStdConnectOptions {
+    let options = GmailClientStdOptions {
         user_id: env::var("GMAIL_USER_ID").unwrap_or_else(|_| String::from("me")),
         ..Default::default()
     };
 
-    GmailClientStd::new(token(), options)
+    let http_auth = SecretString::from(format!("Bearer {}", token()));
+    GmailClientStd::new(http_auth, options)
 }
 
 /// A plain text message from and to the mailbox itself.
@@ -876,7 +877,7 @@ fn mint_token(key: &str) -> String {
     };
 
     let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -885,7 +886,7 @@ fn mint_token(key: &str) -> String {
     };
 
     let response = client
-        .request_jwt_bearer_grant(params)
+        .jwt_bearer_grant_request(params)
         .expect("trade the assertion for an access token");
 
     match response {

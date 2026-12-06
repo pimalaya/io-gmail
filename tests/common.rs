@@ -4,7 +4,8 @@
 //!
 //! [`run`] runs a coroutine inside io-http's real layer over canned
 //! response bytes, giving the bytes it wrote; [`script`] answers each
-//! `HttpSend` with a canned response, keeping the requests asked.
+//! request with the next canned reply of its kind, keeping the requests
+//! asked, in the shape every HTTP crate of the family shares.
 
 #![allow(dead_code)]
 
@@ -95,37 +96,77 @@ pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
     /// The requests the coroutine asked, in order.
-    pub requests: Vec<HttpRequest>,
+    pub asked: Vec<HttpYield>,
 }
 
-/// Runs `coroutine` answering each `HttpSend` with the next of
-/// `responses`, then checks every response was asked; panics when it
-/// asks past them.
-pub fn script<F: Future>(coroutine: F, responses: Vec<HttpResponse>) -> Run<F::Output> {
+impl<T> Run<T> {
+    /// The requests sent with `HttpSend` or `HttpStreamOpen`, in order.
+    pub fn requests(&self) -> Vec<&HttpRequest> {
+        self.asked
+            .iter()
+            .filter_map(|ask| match ask {
+                HttpYield::Send(params) | HttpYield::StreamOpen(params) => Some(&params.request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The wire bytes of the one request sent, as HTTP/1.1 writes them.
+    pub fn wire(&self) -> String {
+        let requests = self.requests();
+        assert_eq!(requests.len(), 1, "expected one request");
+        wire(requests[0])
+    }
+}
+
+/// Runs `coroutine` against `replies`, each request answered with the next
+/// reply, of its kind, then checks every reply was asked.
+///
+/// A `RedirectDecide` whose next reply is of another kind is answered with
+/// what the coroutine proposed, as io-http's layer answers it, the reply
+/// left for the next request: a test scripts a host's decision with a
+/// `RedirectDecide` reply only when it decides otherwise.
+pub fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
     let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
-    let mut responses = responses.into_iter();
-    let mut requests = Vec::new();
+    let mut replies = replies.into_iter().peekable();
+    let mut asked = Vec::new();
 
     let output = loop {
         match pump.resume() {
-            PumpState::Yielded {
-                request: HttpYield::Send(params),
-                answer,
-            } => {
-                let response = responses.next().expect("no canned response left");
-                requests.push(params.request);
-                answer.reply(HttpOutput::Send(Ok(response)));
+            PumpState::Yielded { request, answer } => {
+                let reply = match (&request, replies.peek()) {
+                    (HttpYield::RedirectDecide(_), Some(HttpOutput::RedirectDecide(_))) => {
+                        replies.next()
+                    }
+                    (HttpYield::RedirectDecide(params), _) => {
+                        Some(HttpOutput::RedirectDecide(params.proposed))
+                    }
+                    _ => replies.next(),
+                };
+
+                let reply = match (&request, reply) {
+                    (HttpYield::Send(_), Some(reply @ HttpOutput::Send(_)))
+                    | (HttpYield::StreamOpen(_), Some(reply @ HttpOutput::StreamOpen(_)))
+                    | (HttpYield::StreamRead(_), Some(reply @ HttpOutput::StreamRead(_)))
+                    | (HttpYield::StreamClose(_), Some(reply @ HttpOutput::StreamClose(_)))
+                    | (HttpYield::RedirectDecide(_), Some(reply @ HttpOutput::RedirectDecide(_))) => {
+                        reply
+                    }
+                    (ask, reply) => panic!("expected {}, got {}", kind(reply.as_ref()), name(ask)),
+                };
+
+                asked.push(request);
+                answer.reply(reply);
             }
-            PumpState::Yielded { .. } => panic!("only HttpSend is answered"),
             PumpState::Complete(output) => break output,
         }
     };
 
-    let left = responses.count();
-    assert_eq!(left, 0, "{left} responses never asked");
+    let left = replies.count();
+    assert_eq!(left, 0, "{left} replies never asked");
 
-    Run { output, requests }
+    Run { output, asked }
 }
 
 /// The output of `coroutine` when it completes before asking anything,
@@ -221,4 +262,25 @@ pub fn batch_part(boundary: &str, id: &str, status_line: &str, json: &str) -> St
          \r\n\
          {json}\r\n"
     )
+}
+
+fn name(ask: &HttpYield) -> String {
+    match ask {
+        HttpYield::Send(params) => format!("Send({:?})", params.request),
+        HttpYield::StreamOpen(params) => format!("StreamOpen({:?})", params.request),
+        HttpYield::StreamRead(stream) => format!("StreamRead({stream:?})"),
+        HttpYield::StreamClose(stream) => format!("StreamClose({stream:?})"),
+        HttpYield::RedirectDecide(params) => format!("RedirectDecide({params:?})"),
+    }
+}
+
+fn kind(reply: Option<&HttpOutput<'static>>) -> &'static str {
+    match reply {
+        Some(HttpOutput::Send(_)) => "Send",
+        Some(HttpOutput::StreamOpen(_)) => "StreamOpen",
+        Some(HttpOutput::StreamRead(_)) => "StreamRead",
+        Some(HttpOutput::StreamClose(_)) => "StreamClose",
+        Some(HttpOutput::RedirectDecide(_)) => "RedirectDecide",
+        _ => "nothing",
+    }
 }
