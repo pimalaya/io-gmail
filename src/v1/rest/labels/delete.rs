@@ -1,3 +1,5 @@
+//! # Label delete
+//!
 //! Delete a Gmail label (`users.labels.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/delete>

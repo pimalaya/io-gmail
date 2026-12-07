@@ -1,3 +1,5 @@
+//! # Send-as verify
+//!
 //! Verify a Gmail send-as alias (`users.settings.sendAs.verify`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/verify>

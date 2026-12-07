@@ -1,3 +1,5 @@
+//! # Send-as get
+//!
 //! Get a Gmail send-as alias (`users.settings.sendAs.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/get>

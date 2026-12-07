@@ -1,3 +1,5 @@
+//! # Thread modify
+//!
 //! Modify Gmail thread labels (`users.threads.modify`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/modify>

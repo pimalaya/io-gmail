@@ -1,3 +1,5 @@
+//! # Delegate create
+//!
 //! Create a Gmail delegate (`users.settings.delegates.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/create>

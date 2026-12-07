@@ -1,3 +1,5 @@
+//! # Filter create
+//!
 //! Create a Gmail filter (`users.settings.filters.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters/create>

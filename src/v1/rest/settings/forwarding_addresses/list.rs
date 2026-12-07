@@ -1,3 +1,5 @@
+//! # Forwarding address list
+//!
 //! List the Gmail forwarding addresses
 //! (`users.settings.forwardingAddresses.list`).
 //!

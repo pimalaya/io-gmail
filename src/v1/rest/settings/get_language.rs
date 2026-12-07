@@ -1,3 +1,5 @@
+//! # Language settings get
+//!
 //! Get the Gmail language settings (`users.settings.getLanguage`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getLanguage>

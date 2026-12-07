@@ -1,3 +1,5 @@
+//! # Attachment get
+//!
 //! Get a Gmail message attachment (`users.messages.attachments.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages.attachments/get>

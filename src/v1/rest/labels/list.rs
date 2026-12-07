@@ -1,3 +1,5 @@
+//! # Label list
+//!
 //! List the Gmail labels (`users.labels.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/list>

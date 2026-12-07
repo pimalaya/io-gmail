@@ -1,3 +1,5 @@
+//! # Draft get
+//!
 //! Get a Gmail draft (`users.drafts.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/get>

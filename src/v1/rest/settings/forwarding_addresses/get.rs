@@ -1,3 +1,5 @@
+//! # Forwarding address get
+//!
 //! Get a Gmail forwarding address (`users.settings.forwardingAddresses.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.forwardingAddresses/get>

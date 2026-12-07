@@ -1,3 +1,5 @@
+//! # Message send
+//!
 //! Send a Gmail message (`users.messages.send`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/send>

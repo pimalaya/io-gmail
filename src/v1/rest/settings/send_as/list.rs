@@ -1,3 +1,5 @@
+//! # Send-as list
+//!
 //! List the Gmail send-as aliases (`users.settings.sendAs.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/list>

@@ -1,3 +1,5 @@
+//! # Label update
+//!
 //! Update a Gmail label (`users.labels.update`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/update>

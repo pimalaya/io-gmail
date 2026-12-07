@@ -1,3 +1,5 @@
+//! # Thread get
+//!
 //! Get a Gmail thread (`users.threads.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/get>

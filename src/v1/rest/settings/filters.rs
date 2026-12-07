@@ -1,3 +1,5 @@
+//! # Gmail filters
+//!
 //! Gmail filters (`users.settings.filters`): list, get, create, delete.
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters>

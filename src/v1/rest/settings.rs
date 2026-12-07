@@ -1,3 +1,5 @@
+//! # Gmail settings
+//!
 //! Gmail settings (`users.settings`): vacation, IMAP, POP, language,
 //! auto-forwarding, filters, forwarding addresses, delegates and
 //! send-as aliases.

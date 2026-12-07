@@ -1,3 +1,5 @@
+//! # Message insert
+//!
 //! Insert a Gmail message (`users.messages.insert`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/insert>

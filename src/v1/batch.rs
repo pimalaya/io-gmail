@@ -1,3 +1,5 @@
+//! # Gmail batch
+//!
 //! Combine several Gmail calls into one HTTP request (`POST
 //! /batch/gmail/v1`).
 //!
@@ -34,7 +36,7 @@
 //! ```rust,no_run
 //! use io_gmail::v1::{
 //!     batch::GmailBatchRequest,
-//!     client::{GmailClient, GmailClientStd},
+//!     client::{GmailClient, std::GmailClientStd},
 //!     rest::messages::{GmailMessage, GmailMessageFormat},
 //! };
 //! use secrecy::SecretString;
@@ -111,6 +113,80 @@ const RESPONSE_ID_PREFIX: &str = "response-";
 /// Number of answered parts read per inner call before giving up.
 const MAX_PARTS_PER_REQUEST: usize = 2;
 
+/// Error of one inner call of a batch.
+#[derive(Debug)]
+pub enum GmailBatchResponseError {
+    /// Gmail answered the call with a non-2xx status.
+    Api(GmailApiError),
+    /// The 2xx body could not be parsed as JSON.
+    ParseResponse(serde_json::Error),
+    /// The batch answer holds no part for the call, or one without a
+    /// readable HTTP status line.
+    Missing,
+}
+
+impl GmailBatchResponseError {
+    /// Returns the API error when Gmail answered the call with a
+    /// non-2xx status.
+    pub fn api(&self) -> Option<&GmailApiError> {
+        match self {
+            Self::Api(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Returns the HTTP status code when the error is an API error.
+    pub fn status(&self) -> Option<u16> {
+        self.api().map(|err| err.status)
+    }
+
+    /// Returns how long the server asked to wait before a retry
+    /// ([`GmailApiError::retry_after`]).
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.api().and_then(|err| err.retry_after)
+    }
+
+    /// Whether Google throttled the call
+    /// ([`GmailApiError::is_rate_limited`]).
+    pub fn is_rate_limited(&self) -> bool {
+        self.api().is_some_and(GmailApiError::is_rate_limited)
+    }
+
+    /// Whether the call is worth sending again on its own: rate
+    /// limited whatever its method, a transient 5xx to a safe method
+    /// ([`GmailApiError::is_retryable`], which knows the method of its
+    /// call), or left unanswered by the batch.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Missing) || self.api().is_some_and(GmailApiError::is_retryable)
+    }
+
+    /// Whether the target of the call does not exist (404), such as a
+    /// message deleted since it was listed.
+    pub fn is_not_found(&self) -> bool {
+        self.status() == Some(404)
+    }
+}
+
+impl fmt::Display for GmailBatchResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(err) => fmt::Display::fmt(err, f),
+            Self::ParseResponse(_) => write!(f, "Gmail batch response parsing failed"),
+            Self::Missing => write!(f, "Gmail batch answer holds no response for this call"),
+        }
+    }
+}
+
+impl core::error::Error for GmailBatchResponseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Api(err) => err.source(),
+            Self::ParseResponse(err) => Some(err),
+            Self::Missing => None,
+        }
+    }
+}
+
 /// One inner call of a batch: a request on the Gmail API.
 ///
 /// Its [`Debug`](fmt::Debug) shows the length of its body, never the body.
@@ -127,33 +203,6 @@ pub struct GmailBatchRequest {
     pub path: String,
     /// The JSON body of the call, refused on a `GET`.
     pub body: Option<Vec<u8>>,
-}
-
-impl fmt::Debug for GmailBatchRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let body = self
-            .body
-            .as_ref()
-            .map(|body| format!("{} bytes", body.len()));
-
-        f.debug_struct("GmailBatchRequest")
-            .field("id", &self.id)
-            .field("method", &self.method)
-            .field("path", &self.path)
-            .field("body", &body)
-            .finish()
-    }
-}
-
-impl Default for GmailBatchRequest {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            method: String::from("GET"),
-            path: String::new(),
-            body: None,
-        }
-    }
 }
 
 impl GmailBatchRequest {
@@ -253,6 +302,33 @@ impl GmailBatchRequest {
     }
 }
 
+impl fmt::Debug for GmailBatchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let body = self
+            .body
+            .as_ref()
+            .map(|body| format!("{} bytes", body.len()));
+
+        f.debug_struct("GmailBatchRequest")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("body", &body)
+            .finish()
+    }
+}
+
+impl Default for GmailBatchRequest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            method: String::from("GET"),
+            path: String::new(),
+            body: None,
+        }
+    }
+}
+
 /// The answer to one inner call of a batch.
 #[derive(Debug)]
 pub struct GmailBatchResponse<T> {
@@ -263,80 +339,6 @@ pub struct GmailBatchResponse<T> {
     pub status: Option<u16>,
     /// The parsed 2xx body, or the error of the inner call.
     pub result: Result<T, GmailBatchResponseError>,
-}
-
-/// Error of one inner call of a batch.
-#[derive(Debug)]
-pub enum GmailBatchResponseError {
-    /// Gmail answered the call with a non-2xx status.
-    Api(GmailApiError),
-    /// The 2xx body could not be parsed as JSON.
-    ParseResponse(serde_json::Error),
-    /// The batch answer holds no part for the call, or one without a
-    /// readable HTTP status line.
-    Missing,
-}
-
-impl fmt::Display for GmailBatchResponseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Api(err) => fmt::Display::fmt(err, f),
-            Self::ParseResponse(_) => write!(f, "Gmail batch response parsing failed"),
-            Self::Missing => write!(f, "Gmail batch answer holds no response for this call"),
-        }
-    }
-}
-
-impl core::error::Error for GmailBatchResponseError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Api(err) => err.source(),
-            Self::ParseResponse(err) => Some(err),
-            Self::Missing => None,
-        }
-    }
-}
-
-impl GmailBatchResponseError {
-    /// Returns the API error when Gmail answered the call with a
-    /// non-2xx status.
-    pub fn api(&self) -> Option<&GmailApiError> {
-        match self {
-            Self::Api(err) => Some(err),
-            _ => None,
-        }
-    }
-
-    /// Returns the HTTP status code when the error is an API error.
-    pub fn status(&self) -> Option<u16> {
-        self.api().map(|err| err.status)
-    }
-
-    /// Returns how long the server asked to wait before a retry
-    /// ([`GmailApiError::retry_after`]).
-    pub fn retry_after(&self) -> Option<Duration> {
-        self.api().and_then(|err| err.retry_after)
-    }
-
-    /// Whether Google throttled the call
-    /// ([`GmailApiError::is_rate_limited`]).
-    pub fn is_rate_limited(&self) -> bool {
-        self.api().is_some_and(GmailApiError::is_rate_limited)
-    }
-
-    /// Whether the call is worth sending again on its own: rate
-    /// limited whatever its method, a transient 5xx to a safe method
-    /// ([`GmailApiError::is_retryable`], which knows the method of its
-    /// call), or left unanswered by the batch.
-    pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Missing) || self.api().is_some_and(GmailApiError::is_retryable)
-    }
-
-    /// Whether the target of the call does not exist (404), such as a
-    /// message deleted since it was listed.
-    pub fn is_not_found(&self) -> bool {
-        self.status() == Some(404)
-    }
 }
 
 /// Sends `requests` to [`GMAIL_BATCH_URL`], between 1 and

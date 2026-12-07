@@ -1,3 +1,5 @@
+//! # Filter get
+//!
 //! Get a Gmail filter (`users.settings.filters.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters/get>

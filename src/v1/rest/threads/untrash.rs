@@ -1,3 +1,5 @@
+//! # Thread untrash
+//!
 //! Untrash a Gmail thread (`users.threads.untrash`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/untrash>

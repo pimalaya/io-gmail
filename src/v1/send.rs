@@ -1,3 +1,5 @@
+//! # Gmail exchange
+//!
 //! The exchange every Gmail coroutine runs.
 //!
 //! [`gmail_request`], [`gmail_request_json`] and [`gmail_request_with`]
@@ -16,7 +18,7 @@
 //!
 //! ```rust,no_run
 //! use io_gmail::v1::{
-//!     client::{GmailClient, GmailClientStd, IO},
+//!     client::{GmailClient, IO, std::GmailClientStd},
 //!     send::{gmail_api_url, gmail_request, gmail_send},
 //! };
 //! use secrecy::SecretString;
@@ -59,34 +61,11 @@ use url::Url;
 /// Base URL of the Gmail REST API v1.
 pub const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/";
 
-/// The Gmail API URL of `segments` under [`GMAIL_API_BASE`], each one
-/// percent-encoded as a single path segment, so an id holding `/`, `?` or
-/// `#` cannot reach another resource.
-///
-/// A segment the URL would drop or resolve names no resource and is
-/// refused: an empty one, `.`, `..`, or one holding a tab or a line
-/// break.
-pub fn gmail_api_url(segments: &[&str]) -> Result<Url, GmailSendError> {
-    http_url_build(GMAIL_API_BASE, segments).map_err(|err| match err {
-        HttpUrlBuildError::InvalidBaseUrl(err, _) => GmailSendError::ParseUrl(err),
-        HttpUrlBuildError::InvalidSegment(_) => GmailSendError::InvalidRequest(err.to_string()),
-    })
-}
+/// Maximum length of a summarised error body, in characters.
+const SUMMARY_LEN: usize = 200;
 
-/// Unit marker deserialized from empty 2xx bodies (DELETE, batch
-/// operations, stop).
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct GmailNoResponse;
-
-impl<'de> Deserialize<'de> for GmailNoResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self)
-    }
-}
+/// Number of leading bytes of an error body a summary is made from.
+const SUMMARY_SCAN_LEN: usize = 4096;
 
 /// Errors that can occur during a Gmail exchange.
 pub enum GmailSendError {
@@ -109,6 +88,54 @@ pub enum GmailSendError {
     /// The server answered with a redirect, to this URL, which is never
     /// followed.
     UnexpectedRedirect(Url),
+}
+
+impl GmailSendError {
+    /// Returns the API error when Gmail answered with a non-2xx status.
+    pub fn api(&self) -> Option<&GmailApiError> {
+        match self {
+            Self::Api(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns the HTTP status code when the error is an API error.
+    pub fn status(&self) -> Option<u16> {
+        self.api().map(|err| err.status)
+    }
+
+    /// Returns how long the server asked to wait before a retry
+    /// ([`GmailApiError::retry_after`]).
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.api().and_then(|err| err.retry_after)
+    }
+
+    /// Whether the error is an API error worth retrying later
+    /// ([`GmailApiError::is_retryable`]).
+    pub fn is_retryable(&self) -> bool {
+        self.api().is_some_and(GmailApiError::is_retryable)
+    }
+
+    /// Whether the error is a rate limit answer
+    /// ([`GmailApiError::is_rate_limited`]).
+    pub fn is_rate_limited(&self) -> bool {
+        self.api().is_some_and(GmailApiError::is_rate_limited)
+    }
+
+    /// Whether the target of the request does not exist (404).
+    pub fn is_not_found(&self) -> bool {
+        self.status() == Some(404)
+    }
+
+    /// Whether a `users.history.list` answer says the `startHistoryId`
+    /// is too old or unknown (404): the history cursor expired, and
+    /// the caller must start over from a full listing.
+    ///
+    /// Only meaningful on a history listing, where it is the same test
+    /// as [`Self::is_not_found`].
+    pub fn is_history_expired(&self) -> bool {
+        self.is_not_found()
+    }
 }
 
 impl fmt::Display for GmailSendError {
@@ -169,54 +196,6 @@ impl fmt::Debug for GmailSendError {
     }
 }
 
-impl GmailSendError {
-    /// Returns the API error when Gmail answered with a non-2xx status.
-    pub fn api(&self) -> Option<&GmailApiError> {
-        match self {
-            Self::Api(err) => Some(err.as_ref()),
-            _ => None,
-        }
-    }
-
-    /// Returns the HTTP status code when the error is an API error.
-    pub fn status(&self) -> Option<u16> {
-        self.api().map(|err| err.status)
-    }
-
-    /// Returns how long the server asked to wait before a retry
-    /// ([`GmailApiError::retry_after`]).
-    pub fn retry_after(&self) -> Option<Duration> {
-        self.api().and_then(|err| err.retry_after)
-    }
-
-    /// Whether the error is an API error worth retrying later
-    /// ([`GmailApiError::is_retryable`]).
-    pub fn is_retryable(&self) -> bool {
-        self.api().is_some_and(GmailApiError::is_retryable)
-    }
-
-    /// Whether the error is a rate limit answer
-    /// ([`GmailApiError::is_rate_limited`]).
-    pub fn is_rate_limited(&self) -> bool {
-        self.api().is_some_and(GmailApiError::is_rate_limited)
-    }
-
-    /// Whether the target of the request does not exist (404).
-    pub fn is_not_found(&self) -> bool {
-        self.status() == Some(404)
-    }
-
-    /// Whether a `users.history.list` answer says the `startHistoryId`
-    /// is too old or unknown (404): the history cursor expired, and
-    /// the caller must start over from a full listing.
-    ///
-    /// Only meaningful on a history listing, where it is the same test
-    /// as [`Self::is_not_found`].
-    pub fn is_history_expired(&self) -> bool {
-        self.is_not_found()
-    }
-}
-
 impl From<HttpQuerySerializeError> for GmailSendError {
     fn from(err: HttpQuerySerializeError) -> Self {
         Self::InvalidRequest(err.to_string())
@@ -255,18 +234,6 @@ pub struct GmailApiError {
     /// the batch fill it in, [`Self::parse`] leaves it empty.
     pub method: String,
 }
-
-impl fmt::Display for GmailApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            status, message, ..
-        } = self;
-
-        write!(f, "Gmail API returned HTTP {status}: {message}")
-    }
-}
-
-impl core::error::Error for GmailApiError {}
 
 impl GmailApiError {
     /// Reads Gmail's error envelope out of a non-2xx body, falling back
@@ -350,6 +317,48 @@ impl GmailApiError {
         self.status == 404
     }
 }
+
+impl fmt::Display for GmailApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status, message, ..
+        } = self;
+
+        write!(f, "Gmail API returned HTTP {status}: {message}")
+    }
+}
+
+impl core::error::Error for GmailApiError {}
+
+/// The Gmail API URL of `segments` under [`GMAIL_API_BASE`], each one
+/// percent-encoded as a single path segment, so an id holding `/`, `?` or
+/// `#` cannot reach another resource.
+///
+/// A segment the URL would drop or resolve names no resource and is
+/// refused: an empty one, `.`, `..`, or one holding a tab or a line
+/// break.
+pub fn gmail_api_url(segments: &[&str]) -> Result<Url, GmailSendError> {
+    http_url_build(GMAIL_API_BASE, segments).map_err(|err| match err {
+        HttpUrlBuildError::InvalidBaseUrl(err, _) => GmailSendError::ParseUrl(err),
+        HttpUrlBuildError::InvalidSegment(_) => GmailSendError::InvalidRequest(err.to_string()),
+    })
+}
+
+/// Unit marker deserialized from empty 2xx bodies (DELETE, batch
+/// operations, stop).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct GmailNoResponse;
+
+impl<'de> Deserialize<'de> for GmailNoResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
 /// Builds an authorized, bodiless Gmail request: `method` on `url`,
 /// accepting JSON.
 ///
@@ -518,12 +527,6 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String) {
     }
 }
 
-/// Maximum length of a summarised error body, in characters.
-const SUMMARY_LEN: usize = 200;
-
-/// Number of leading bytes of an error body a summary is made from.
-const SUMMARY_SCAN_LEN: usize = 4096;
-
 /// Boils a body that is not an error envelope down to one readable
 /// line: the `title` of an HTML page, else its text without markup,
 /// whitespace collapsed, capped at [`SUMMARY_LEN`] characters.
@@ -600,158 +603,4 @@ pub(crate) fn gmail_authorization(http_auth: &SecretString) -> Result<String, Gm
     }
 
     Ok(authorization)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{string::ToString, vec};
-
-    use io_free::io::Io;
-    use io_http::{
-        coroutine::{Http, HttpSendError},
-        rfc9112::send::Http11SendError,
-    };
-    use secrecy::SecretString;
-    use serde_json::Value;
-
-    use crate::{
-        script::*,
-        v1::send::{GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send},
-    };
-
-    const IO: Io<Http> = Io::new();
-
-    fn get(path: &[&str]) -> io_http::rfc9110::request::HttpRequest {
-        let auth = SecretString::from("Bearer fake-token");
-        let url = gmail_api_url(path).unwrap();
-        gmail_request(&auth, "GET", url).unwrap()
-    }
-
-    #[test]
-    fn empty_and_dot_segments_are_refused() {
-        for id in ["", ".", ".."] {
-            let result = gmail_api_url(&["users", "me", "labels", id]);
-
-            assert!(
-                matches!(result, Err(GmailSendError::InvalidRequest(_))),
-                "id {id:?} got: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn segments_the_url_would_alter_are_refused() {
-        for id in [".\t.", "\n..", "Label\t_1", "Label_1\r\n"] {
-            let result = gmail_api_url(&["users", "me", "labels", id]);
-
-            assert!(
-                matches!(result, Err(GmailSendError::InvalidRequest(_))),
-                "id {id:?} got: {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn each_segment_stays_one_path_segment() {
-        let url = gmail_api_url(&["users", "me", "labels", "Label_1?x=1#f/../2"]).unwrap();
-
-        assert_eq!(
-            url.as_str(),
-            "https://gmail.googleapis.com/gmail/v1/users/me/labels/Label_1%3Fx=1%23f%2F..%2F2"
-        );
-        assert_eq!(url.query(), None);
-        assert_eq!(url.fragment(), None);
-    }
-
-    /// The request asked is the one built, the host of its URL written by
-    /// the host's serialiser.
-    #[test]
-    fn request_is_asked_as_built() {
-        let request = get(&["users", "me", "profile"]);
-        let run = script(gmail_send::<_, Value>(IO, request), vec![ok(b"{}")]);
-        let wire = run.wire();
-
-        assert!(
-            wire.starts_with("GET /gmail/v1/users/me/profile HTTP/1.1\r\n"),
-            "{wire}"
-        );
-        assert!(wire.contains("host: gmail.googleapis.com\r\n"), "{wire}");
-        assert!(
-            wire.contains("Authorization: Bearer fake-token\r\n"),
-            "{wire}"
-        );
-        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
-    }
-
-    #[test]
-    fn empty_success_body_reads_as_an_empty_object() {
-        let request = get(&["users", "me", "labels", "L1"]);
-        let run = script(
-            gmail_send::<_, GmailNoResponse>(IO, request),
-            vec![send(204, b"")],
-        );
-        assert_eq!(run.output.unwrap(), GmailNoResponse);
-
-        let request = get(&["users", "me", "labels", "L1"]);
-        let run = script(gmail_send::<_, Value>(IO, request), vec![send(200, b"")]);
-        assert_eq!(run.output.unwrap(), serde_json::json!({}));
-    }
-
-    /// A redirect is a value, never followed; neither its message nor its
-    /// `Debug` holds the userinfo or the query of the URL it names.
-    #[test]
-    fn redirect_returns_unexpected_redirect() {
-        let location = "https://alice:hunter2@other.example.com/gmail/?token=s3cr3t";
-        let request = get(&["users", "me", "profile"]);
-        let reply = send_with(302, &[("Location", location)]);
-        let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
-        let err = run.output.unwrap_err();
-        let message = err.to_string();
-
-        assert!(
-            matches!(&err, GmailSendError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-        let shown = "https://[REDACTED]@other.example.com/gmail/?token=[REDACTED]";
-        assert!(message.ends_with(shown), "{message}");
-
-        let debug = alloc::format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains(shown), "{debug}");
-    }
-
-    /// A 3xx carrying no location reads as its status.
-    #[test]
-    fn redirect_without_location_returns_api_error() {
-        let request = get(&["users", "me", "profile"]);
-        let run = script(gmail_send::<_, Value>(IO, request), vec![send(302, b"")]);
-
-        assert_eq!(run.output.unwrap_err().status(), Some(302));
-    }
-
-    #[test]
-    fn host_failure_returns_send_error() {
-        let request = get(&["users", "me", "profile"]);
-        let reply = fail(HttpSendError::Send(Http11SendError::Eof));
-        let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
-
-        assert!(matches!(
-            run.output.unwrap_err(),
-            GmailSendError::Send(HttpSendError::Send(Http11SendError::Eof))
-        ));
-    }
-
-    /// The token is checked where the request is built, before anything
-    /// is asked.
-    #[test]
-    fn token_holding_a_control_character_is_refused() {
-        let auth = SecretString::from("Bearer fake\r\nX-Injected: 1");
-        let url = gmail_api_url(&["users", "me", "profile"]).unwrap();
-        let result = gmail_request(&auth, "GET", url);
-
-        assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
-    }
 }

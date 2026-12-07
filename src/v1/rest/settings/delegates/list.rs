@@ -1,3 +1,5 @@
+//! # Delegate list
+//!
 //! List the Gmail delegates (`users.settings.delegates.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/list>

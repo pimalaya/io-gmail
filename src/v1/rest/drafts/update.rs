@@ -1,3 +1,5 @@
+//! # Draft update
+//!
 //! Update a Gmail draft (`users.drafts.update`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/update>

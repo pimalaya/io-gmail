@@ -28,8 +28,8 @@ path = "tests/batch.rs"
 required-features = ["client"]
 
 [[test]]
-name = "common"
-path = "tests/common.rs"
+name = "client"
+path = "tests/client.rs"
 required-features = ["client"]
 
 [[test]]

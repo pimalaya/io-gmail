@@ -1,3 +1,5 @@
+//! # Forwarding address delete
+//!
 //! Delete a Gmail forwarding address
 //! (`users.settings.forwardingAddresses.delete`).
 //!

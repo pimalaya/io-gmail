@@ -1,3 +1,5 @@
+//! # Message trash
+//!
 //! Trash a Gmail message (`users.messages.trash`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/trash>

@@ -1,3 +1,5 @@
+//! # Message import
+//!
 //! Import a Gmail message (`users.messages.import`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/import>

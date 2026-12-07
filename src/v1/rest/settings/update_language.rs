@@ -1,3 +1,5 @@
+//! # Language settings update
+//!
 //! Update the Gmail language settings (`users.settings.updateLanguage`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/updateLanguage>

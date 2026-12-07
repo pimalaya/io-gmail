@@ -1,3 +1,5 @@
+//! # Push watch
+//!
 //! Set up Gmail push notifications (`users.watch`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users/watch>

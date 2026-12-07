@@ -1,3 +1,5 @@
+//! # Delegate get
+//!
 //! Get a Gmail delegate (`users.settings.delegates.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/get>

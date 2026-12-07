@@ -1,3 +1,5 @@
+//! # Send-as patch
+//!
 //! Patch a Gmail send-as alias (`users.settings.sendAs.patch`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/patch>

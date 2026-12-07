@@ -1,3 +1,5 @@
+//! # IMAP settings get
+//!
 //! Get the Gmail IMAP settings (`users.settings.getImap`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getImap>

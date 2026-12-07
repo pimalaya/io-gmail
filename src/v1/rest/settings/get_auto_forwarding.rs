@@ -1,3 +1,5 @@
+//! # Auto-forwarding get
+//!
 //! Get the Gmail auto-forwarding settings (`users.settings.getAutoForwarding`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getAutoForwarding>

@@ -1,3 +1,5 @@
+//! # Gmail live
+//!
 //! End-to-end Gmail REST API test.
 //!
 //! Google only accepts an OAuth2 Bearer token, and there are two ways
@@ -50,7 +52,7 @@ use std::{
 };
 
 use io_gmail::v1::{
-    client::{GmailClient, GmailClientStd, GmailClientStdOptions},
+    client::{GmailClient, connect::GmailClientOptions, std::GmailClientStd},
     history_poll::GmailHistoryPollEvent,
     rest::{
         drafts::{GmailDraft, list::GmailDraftListParams},
@@ -674,7 +676,7 @@ impl Leftovers {
 fn connect() -> GmailClientStd {
     env_logger::try_init().ok();
 
-    let options = GmailClientStdOptions {
+    let options = GmailClientOptions {
         user_id: env::var("GMAIL_USER_ID").unwrap_or_else(|_| String::from("me")),
         ..Default::default()
     };

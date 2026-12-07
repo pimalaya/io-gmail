@@ -1,3 +1,5 @@
+//! # Message delete
+//!
 //! Delete a Gmail message (`users.messages.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/delete>

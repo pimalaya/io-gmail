@@ -1,8 +1,10 @@
-//! Offline log test: a capturing logger records every line the coroutines
-//! log at trace level while they send a body carrying private content. It
-//! is alone in its binary so that the global logger sees no other test.
+//! # Logs
+//!
+//! A capturing logger records every line the coroutines log at trace level
+//! while they send a body carrying private content. It is alone in its
+//! binary so that the global logger sees no other test.
 
-mod common;
+mod scripted;
 
 use std::sync::Mutex;
 
@@ -41,12 +43,14 @@ use io_gmail::v1::{
 use log::{LevelFilter, Log, Metadata, Record};
 use secrecy::SecretString;
 
-use common::{IO, json_response, run};
+use crate::scripted::{IO, json_response, run};
 
 /// The private content every body carries, never to be logged.
 const PRIVATE: &str = "PRIVATE-CONTENT-7f3a";
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+static LOGGER: Capturing = Capturing;
 
 /// A logger keeping every line it is given.
 struct Capturing;
@@ -62,8 +66,6 @@ impl Log for Capturing {
 
     fn flush(&self) {}
 }
-
-static LOGGER: Capturing = Capturing;
 
 fn auth() -> SecretString {
     SecretString::from("Bearer fake-token")

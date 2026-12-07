@@ -1,3 +1,5 @@
+//! # Send-as update
+//!
 //! Update a Gmail send-as alias (`users.settings.sendAs.update`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/update>

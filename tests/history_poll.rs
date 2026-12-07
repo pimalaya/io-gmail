@@ -1,8 +1,10 @@
-//! Offline history poll tests: each round runs against a scripted host
-//! answering one canned response per request, covering what it reports,
-//! where it starts from and how it fails.
+//! # History poll
+//!
+//! Each round runs against a scripted host answering one canned response
+//! per request, covering what it reports, where it starts from and how it
+//! fails.
 
-mod common;
+mod scripted;
 
 use io_gmail::v1::history_poll::{
     GMAIL_HISTORY_POLL_MAX_PAGES, GmailHistoryPollError, GmailHistoryPollEvent, gmail_history_poll,
@@ -13,7 +15,7 @@ use io_http::{
 };
 use secrecy::SecretString;
 
-use common::{IO, Run, json, refused, script, wire};
+use crate::scripted::{IO, Run, json, refused, script, wire};
 
 fn auth() -> SecretString {
     SecretString::from("Bearer fake-token")

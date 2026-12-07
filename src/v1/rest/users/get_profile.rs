@@ -1,3 +1,5 @@
+//! # Profile get
+//!
 //! Get a Gmail user profile (`users.getProfile`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users/getProfile>

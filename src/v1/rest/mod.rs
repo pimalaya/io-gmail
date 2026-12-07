@@ -1,3 +1,5 @@
+//! # Gmail REST API
+//!
 //! Gmail REST API (`users.*`), flattened: each method is a file and
 //! each sub-resource a module, mirroring the reference tree.
 //!

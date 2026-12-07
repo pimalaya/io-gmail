@@ -1,15 +1,13 @@
 //! # Gmail client surfaces
 //!
-//! Two traits and one implementation of them. [`GmailClient`] and
-//! [`GmailClientAsync`] carry the method surface (`client` feature, no
-//! std): implement `run`, which pumps a coroutine over io-http's [`Http`]
-//! vocabulary against a transport, and the accessors to the credential
-//! and the mailbox owner, and inherit every method. [`GmailClientStd`]
-//! (`std` feature) is the opinionated blocking implementation: io-http's
-//! [`HttpClientStd`], an [`HttpLayer`] keeping one connection per origin
-//! over pimalaya-stream's [`NetHost`], so that the API
-//! (`gmail.googleapis.com`) and the batch endpoint (`www.googleapis.com`)
-//! each keep their own.
+//! [`GmailClient`] and [`GmailClientAsync`] carry the method surface
+//! (`client` feature, no std): implement `run`, which pumps a coroutine over
+//! io-http's [`Http`] vocabulary against a transport, and the accessors to
+//! the credential and the mailbox owner, and inherit every method.
+//!
+//! The submodules hold the rest: [`error`] the error of every surface,
+//! [`connect`] the options a client opens its connections with, [`std`] the
+//! blocking implementation (`std` feature).
 //!
 //! The crate picks no TLS provider: the application enables one on
 //! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
@@ -19,7 +17,7 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use io_gmail::v1::client::{GmailClient, GmailClientStd};
+//! use io_gmail::v1::client::{GmailClient, std::GmailClientStd};
 //! use secrecy::SecretString;
 //!
 //! let http_auth = SecretString::from("Bearer token");
@@ -28,32 +26,28 @@
 //!
 //! println!("email address: {}", profile.email_address);
 //! ```
-//!
-//! [`NetHost`]: pimalaya_stream::net::NetHost
-//! [`HttpLayer`]: io_http::layer::HttpLayer
-//! [`HttpClientStd`]: io_http::client::HttpClientStd
 
 #[cfg(feature = "std")]
-use core::time::Duration;
-use core::{fmt, future::Future};
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod connect;
+pub mod error;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub mod std;
 
-use alloc::{borrow::ToOwned, boxed::Box, string::String, vec::Vec};
+use core::future::Future;
+
+use alloc::{borrow::ToOwned, string::String, vec::Vec};
 
 use io_free::io::Io;
-#[cfg(feature = "std")]
-use io_http::client::{HTTP_READ_TIMEOUT, HttpClient, HttpClientError, HttpClientStd};
-use io_http::{
-    coroutine::{Http, HttpSendError, http_send_error},
-    rfc9110::request::HttpRequest,
-};
-#[cfg(feature = "std")]
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use io_http::{coroutine::Http, rfc9110::request::HttpRequest};
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 
 use crate::v1::{
     batch::{GmailBatchRequest, GmailBatchResponse, gmail_batch},
-    history_poll::{GmailHistoryPollError, GmailHistoryPollEvent, gmail_history_poll},
+    client::error::GmailClientError,
+    history_poll::{GmailHistoryPollEvent, gmail_history_poll},
     rest::{
         drafts::{
             GmailDraft, create::*, delete::*, get::*, list::*, send::gmail_draft_send, update::*,
@@ -96,85 +90,11 @@ use crate::v1::{
         },
         users::{get_profile::*, stop::*, watch::*},
     },
-    send::{GmailNoResponse, GmailSendError, gmail_send},
+    send::{GmailNoResponse, gmail_send},
 };
 
 /// The vocabulary token every client method runs with.
 pub const IO: Io<Http> = Io::new();
-
-/// Errors returned by the client surfaces.
-#[derive(Debug)]
-pub enum GmailClientError {
-    /// A Gmail exchange failed.
-    Send(GmailSendError),
-    /// A history poll round failed.
-    HistoryPoll(GmailHistoryPollError),
-    /// The implementor's own transport failed.
-    ///
-    /// [`GmailClientStd`] answers its network failures to the coroutine,
-    /// so they come back in its error; this variant is for failures
-    /// outside any coroutine, such as a JNI upcall or a runtime-specific
-    /// socket error.
-    Transport(Box<dyn core::error::Error + Send + Sync>),
-}
-
-impl fmt::Display for GmailClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(err) => fmt::Display::fmt(err, f),
-            Self::HistoryPoll(err) => fmt::Display::fmt(err, f),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl core::error::Error for GmailClientError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Send(err) => err.source(),
-            Self::HistoryPoll(err) => err.source(),
-            Self::Transport(err) => err.source(),
-        }
-    }
-}
-
-impl From<GmailSendError> for GmailClientError {
-    fn from(err: GmailSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
-impl From<GmailHistoryPollError> for GmailClientError {
-    fn from(err: GmailHistoryPollError) -> Self {
-        Self::HistoryPoll(err)
-    }
-}
-
-impl GmailClientError {
-    /// The HTTP exchange failure this error comes from, if any, whatever
-    /// the method: the connection could not be opened
-    /// ([`HttpSendError::Connect`], no byte of the request written), was
-    /// lost or interrupted once the exchange started
-    /// ([`HttpSendError::Net`]), or the response could not be read
-    /// ([`HttpSendError::Send`]).
-    ///
-    /// `None` for a failure of Gmail's own: a status, a redirect, a
-    /// response that does not parse, an argument refused; and `None` for a
-    /// request refused before any byte of it was sent
-    /// ([`HttpSendError::is_refused`]: a URL scheme other than `http` and
-    /// `https`, a URL with no host, a head that cannot be serialised),
-    /// which fails the same way when sent again.
-    ///
-    /// It walks the source chain with io-http's [`http_send_error`], so
-    /// that a caller tells a network failure from a refusal without
-    /// matching every method's error.
-    pub fn http_send_error(&self) -> Option<&HttpSendError> {
-        match self {
-            Self::Transport(err) => http_send_error(err.as_ref()),
-            err => http_send_error(err),
-        }
-    }
-}
 
 /// Emits the [`GmailClient`] and [`GmailClientAsync`] method surfaces
 /// from a single list of delegations.
@@ -253,6 +173,8 @@ macro_rules! gmail_client_methods {
         /// [`batch`]: Self::batch
         /// [`message_send`]: Self::message_send
         /// [`message_delete`]: Self::message_delete
+        /// [`GmailClientStd`]: crate::v1::client::std::GmailClientStd
+        /// [`GmailSendError::UnexpectedRedirect`]: crate::v1::send::GmailSendError::UnexpectedRedirect
         /// [`HttpSend`]: io_http::coroutine::HttpSend
         /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
         /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
@@ -833,397 +755,5 @@ gmail_client_methods! {
     /// (`users.settings.sendAs.verify`, [`gmail_send_as_verify`]).
     fn send_as_verify(send_as_email: &str) -> GmailNoResponse {
         gmail_send_as_verify(IO, auth, user_id, send_as_email)
-    }
-}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-/// Optional settings for [`GmailClientStd`].
-///
-/// The default uses the TLS backend default, resolves the proxy from the
-/// environment, targets the mailbox `me` and waits io-http's
-/// [`HTTP_READ_TIMEOUT`], 60 s, for a read.
-#[derive(Clone, Debug)]
-pub struct GmailClientStdOptions {
-    /// How `https` connections are secured. A non-empty `tls.rustls.alpn`
-    /// replaces the ALPN protocols offered; empty, the default, offers
-    /// [`GmailClientStd::default_alpn`] (`http/1.1`).
-    pub tls: Tls,
-    /// How the connections reach the API: [`Proxy::System`] resolves it
-    /// from the environment, [`Proxy::None`] connects directly.
-    pub proxy: Proxy,
-    /// Owner of the mailbox the requests target (`me` by default).
-    pub user_id: String,
-    /// How long a read waits for the server, `None` waiting for ever. It
-    /// bounds the connect, the TLS handshake and each write too.
-    pub read_timeout: Option<Duration>,
-}
-
-#[cfg(feature = "std")]
-impl Default for GmailClientStdOptions {
-    fn default() -> Self {
-        Self {
-            tls: Tls::default(),
-            proxy: Proxy::default(),
-            user_id: String::from("me"),
-            read_timeout: Some(HTTP_READ_TIMEOUT),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-/// Std-blocking Gmail client: io-http's [`HttpClientStd`], keeping one
-/// connection per origin, plus the credential and the mailbox owner.
-///
-/// Nothing is sent until the first method runs: the connections open as
-/// the requests need them.
-///
-/// The layer resends a request of a safe method (GET) once on a new
-/// connection when a reused one fails before any byte of the response. A
-/// write lost that way is written once and fails with the network error
-/// that lost it ([`GmailClientError::http_send_error`]): its first attempt
-/// may have landed, so read the resource again before sending it again,
-/// since a landed send would go out twice and a landed delete fail with a
-/// 404.
-pub struct GmailClientStd {
-    http: HttpClientStd,
-    /// The `Authorization` header value added to every request
-    /// (`Bearer <token>`), to replace before the token expires.
-    pub http_auth: SecretString,
-    /// Owner of the mailbox the requests target (usually `me`).
-    pub user_id: String,
-}
-
-#[cfg(feature = "std")]
-impl GmailClient for GmailClientStd {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GmailClientError: From<E>,
-    {
-        let coroutine = async { Ok::<_, HttpClientError>(coroutine.await) };
-
-        match self.http.run(coroutine) {
-            Ok(output) => Ok(output?),
-            Err(err) => Err(GmailClientError::Transport(Box::new(err))),
-        }
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.user_id
-    }
-}
-
-#[cfg(feature = "std")]
-impl GmailClientStd {
-    /// Builds a client sending `http_auth`, the whole `Authorization`
-    /// header value (`Bearer <token>`), with every request, its
-    /// connections opened with the TLS and the proxy of `opts` as the
-    /// requests need them.
-    pub fn new(http_auth: SecretString, opts: GmailClientStdOptions) -> Self {
-        let GmailClientStdOptions {
-            tls,
-            proxy,
-            user_id,
-            read_timeout,
-        } = opts;
-
-        let alpn = tls.rustls.alpn.clone();
-        let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
-        http.read_timeout = read_timeout;
-
-        if !alpn.is_empty() {
-            http.layer().alpn = alpn;
-        }
-
-        Self {
-            http,
-            http_auth,
-            user_id,
-        }
-    }
-
-    /// Default ALPN list for Gmail TLS handshakes: `["http/1.1"]`.
-    pub fn default_alpn() -> Vec<String> {
-        HttpClientStd::default_alpn()
-    }
-
-    /// The HTTP client answering the requests: its layer (ALPN, head
-    /// limit, probe) and its read timeout are the Gmail client's.
-    pub fn http(&mut self) -> &mut HttpClientStd {
-        &mut self.http
-    }
-}
-
-#[cfg(feature = "std")]
-impl fmt::Debug for GmailClientStd {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GmailClientStd")
-            .field("http_auth", &self.http_auth)
-            .field("user_id", &self.user_id)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::{future::Future, mem};
-
-    use alloc::{borrow::ToOwned, boxed::Box, string::String, vec, vec::Vec};
-
-    use io_free::net::NetError;
-    use io_http::{
-        client::HttpClientError,
-        coroutine::{HttpOutput, HttpSendError},
-        rfc9112::send::Http11SendError,
-    };
-
-    use secrecy::SecretString;
-
-    use crate::{
-        script::*,
-        v1::{
-            batch::GmailBatchRequest,
-            client::{GmailClient, GmailClientAsync, GmailClientError},
-            history_poll::GmailHistoryPollError,
-            rest::messages::GmailMessageFormat,
-            send::GmailSendError,
-        },
-    };
-
-    /// A client answering each request with the next canned reply, and
-    /// keeping the request lines it was asked.
-    struct Scripted {
-        replies: Vec<HttpOutput<'static>>,
-        lines: Vec<String>,
-        http_auth: SecretString,
-    }
-
-    impl Scripted {
-        fn new(replies: Vec<HttpOutput<'static>>) -> Self {
-            Self {
-                replies,
-                lines: Vec::new(),
-                http_auth: SecretString::from("Bearer fake-token"),
-            }
-        }
-    }
-
-    impl GmailClient for Scripted {
-        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
-        where
-            F: Future<Output = Result<T, E>>,
-            GmailClientError: From<E>,
-        {
-            let run = script(coroutine, mem::take(&mut self.replies));
-
-            for request in run.requests() {
-                let wire = request.to_http_11_vec().unwrap();
-                let wire = String::from_utf8(wire).unwrap();
-                self.lines.extend(wire.lines().next().map(str::to_owned));
-            }
-
-            Ok(run.output?)
-        }
-
-        fn http_auth(&self) -> &SecretString {
-            &self.http_auth
-        }
-
-        fn user_id(&self) -> &str {
-            "me"
-        }
-    }
-
-    /// A method addresses the mailbox owner of the client.
-    #[test]
-    fn a_method_runs_over_the_implementor() {
-        let mut client = Scripted::new(vec![ok(br#"{"id":"m1"}"#)]);
-        let message = client.message_get("m1", GmailMessageFormat::Minimal, &[]);
-
-        assert_eq!(message.unwrap().id, "m1");
-        assert_eq!(
-            client.lines,
-            ["GET /gmail/v1/users/me/messages/m1?format=MINIMAL HTTP/1.1"]
-        );
-    }
-
-    /// An async client whose transport is never reached.
-    struct Detached {
-        http_auth: SecretString,
-    }
-
-    impl GmailClientAsync for Detached {
-        async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
-        where
-            F: Future<Output = Result<T, E>> + Send,
-            T: Send,
-            E: Send,
-            GmailClientError: From<E>,
-        {
-            drop(coroutine);
-            let err = GmailSendError::InvalidRequest("detached".into());
-            Err(GmailClientError::Send(err))
-        }
-
-        fn http_auth(&self) -> &SecretString {
-            &self.http_auth
-        }
-
-        fn user_id(&self) -> &str {
-            "me"
-        }
-    }
-
-    fn assert_send<T: Send>(_: T) {}
-
-    /// The futures of the async twin move onto a spawned task.
-    #[test]
-    fn async_methods_are_send() {
-        let mut client = Detached {
-            http_auth: SecretString::from("Bearer fake-token"),
-        };
-        let requests: [GmailBatchRequest; 0] = [];
-
-        assert_send(client.profile_get());
-        assert_send(client.message_list(&Default::default()));
-        assert_send(client.message_get("m1", GmailMessageFormat::Raw, &["Subject"]));
-        assert_send(client.batch::<serde_json::Value>(&requests));
-        assert_send(client.history_poll("INBOX", Some("100")));
-    }
-
-    /// The same network failure reads the same whatever the method, and a
-    /// failure of Gmail's own reads as none.
-    #[test]
-    fn http_send_error_tells_the_network_from_a_refusal() {
-        let connect = fail(HttpSendError::Connect(NetError::TimedOut));
-        let mut client = Scripted::new(vec![connect]);
-        let err = client.label_list().unwrap_err();
-        assert!(
-            matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
-            "{err:?}"
-        );
-
-        let lost = fail(HttpSendError::Net(NetError::Eof));
-        let mut client = Scripted::new(vec![lost]);
-        let err = client.history_poll("INBOX", Some("100")).unwrap_err();
-        assert!(
-            matches!(
-                &err,
-                GmailClientError::HistoryPoll(GmailHistoryPollError::Send(_))
-            ),
-            "{err:?}"
-        );
-        assert!(
-            matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
-            "{err:?}"
-        );
-
-        let cut = fail(HttpSendError::Send(Http11SendError::Eof));
-        let mut client = Scripted::new(vec![cut]);
-        let requests = [GmailBatchRequest::message_delete("d1", "me", "m1").unwrap()];
-        let err = client.batch::<serde_json::Value>(&requests).unwrap_err();
-        assert!(
-            matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
-            "{err:?}"
-        );
-
-        let mut client = Scripted::new(vec![send(403, b"")]);
-        let err = client.label_list().unwrap_err();
-        assert!(err.http_send_error().is_none(), "{err:?}");
-        assert!(
-            matches!(&err, GmailClientError::Send(err) if err.api().map(|err| err.status) == Some(403)),
-            "{err:?}"
-        );
-
-        let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
-        let err = GmailClientError::Transport(Box::new(transport));
-        assert!(matches!(
-            err.http_send_error(),
-            Some(HttpSendError::Net(NetError::Interrupted))
-        ));
-    }
-
-    /// The passthrough sends the request as it is, its credential the one
-    /// the caller put in it.
-    #[test]
-    fn raw_sends_the_request_as_it_is() {
-        use crate::v1::send::{gmail_api_url, gmail_request};
-
-        let mut client = Scripted::new(vec![ok(br#"{"labels":[]}"#)]);
-        let url = gmail_api_url(&["users", "me", "labels"]).unwrap();
-        let request = gmail_request(client.http_auth(), "GET", url).unwrap();
-        let labels: serde_json::Value = client.raw(request).unwrap();
-
-        assert_eq!(labels, serde_json::json!({ "labels": [] }));
-        assert_eq!(client.lines, ["GET /gmail/v1/users/me/labels HTTP/1.1"]);
-    }
-
-    /// The std client offers `http/1.1` through ALPN unless the options
-    /// name protocols of their own, which replace it.
-    #[cfg(feature = "std")]
-    #[test]
-    fn std_client_offers_http11_unless_the_options_name_protocols() {
-        use alloc::string::ToString;
-
-        use crate::v1::client::{GmailClientStd, GmailClientStdOptions};
-
-        let auth = SecretString::from("Bearer t");
-        let mut client = GmailClientStd::new(auth.clone(), Default::default());
-        assert_eq!(client.http().layer().alpn, ["http/1.1"]);
-
-        let mut opts = GmailClientStdOptions::default();
-        opts.tls.rustls.alpn = vec!["h2".to_string()];
-        let mut client = GmailClientStd::new(auth, opts);
-        assert_eq!(client.http().layer().alpn, ["h2"]);
-    }
-
-    /// Each message of an error's chain says its own level only: none
-    /// repeats the message of a source below it, which a caller prints
-    /// by walking `source()`.
-    #[test]
-    fn no_error_message_repeats_its_source() {
-        use alloc::string::ToString;
-        use core::error::Error;
-
-        use crate::v1::batch::GmailBatchResponseError;
-
-        let json = || serde_json::from_str::<u8>("x").unwrap_err();
-        let lost = || HttpSendError::Connect(NetError::Eof);
-        let url = || url::Url::parse("no scheme").unwrap_err();
-
-        let errors: Vec<Box<dyn Error>> = vec![
-            Box::new(GmailSendError::Send(lost())),
-            Box::new(GmailSendError::SerializeRequest(json())),
-            Box::new(GmailSendError::ParseResponse(json())),
-            Box::new(GmailSendError::ParseUrl(url())),
-            Box::new(GmailBatchResponseError::ParseResponse(json())),
-            Box::new(GmailHistoryPollError::from(GmailSendError::Send(lost()))),
-            Box::new(GmailClientError::from(GmailSendError::Send(lost()))),
-            Box::new(GmailClientError::from(GmailHistoryPollError::from(
-                GmailSendError::Send(lost()),
-            ))),
-            Box::new(GmailClientError::Transport(Box::new(
-                HttpClientError::Send(lost()),
-            ))),
-        ];
-
-        for err in errors {
-            let top = err.to_string();
-            let mut cur = err.source();
-
-            while let Some(source) = cur {
-                assert!(
-                    !top.contains(&source.to_string()),
-                    "{top:?} repeats {source}"
-                );
-                cur = source.source();
-            }
-        }
     }
 }

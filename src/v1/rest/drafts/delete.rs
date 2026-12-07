@@ -1,3 +1,5 @@
+//! # Draft delete
+//!
 //! Delete a Gmail draft (`users.drafts.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/delete>

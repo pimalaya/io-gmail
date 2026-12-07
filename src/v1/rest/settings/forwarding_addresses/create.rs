@@ -1,3 +1,5 @@
+//! # Forwarding address create
+//!
 //! Create a Gmail forwarding address
 //! (`users.settings.forwardingAddresses.create`).
 //!

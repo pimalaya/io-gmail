@@ -1,3 +1,5 @@
+//! # Send-as create
+//!
 //! Create a Gmail send-as alias (`users.settings.sendAs.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/create>

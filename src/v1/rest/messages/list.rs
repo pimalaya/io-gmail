@@ -1,3 +1,5 @@
+//! # Message list
+//!
 //! List the Gmail messages (`users.messages.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/list>

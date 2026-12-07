@@ -1,8 +1,10 @@
-//! Offline memory test: a counting allocator measures the peak of live
-//! bytes while a coroutine reads a large response. It is alone in its
-//! binary so that no other test allocates meanwhile.
+//! # Memory
+//!
+//! A counting allocator measures the peak of live bytes while a coroutine
+//! reads a large response. It is alone in its binary so that no other test
+//! allocates meanwhile.
 
-mod common;
+mod scripted;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -13,10 +15,28 @@ use io_gmail::v1::rest::messages::{GmailMessageFormat, get::gmail_message_get};
 use io_http::coroutine::HttpOutput;
 use secrecy::SecretString;
 
-use common::{IO, json, json_response, layered, script};
+use crate::scripted::{IO, json, json_response, layered, script};
+
+/// Size of a read of the std client, and of a TLS record.
+const READ_LEN: usize = 16 * 1024;
+
+/// Size of the raw message read.
+const RAW_LEN: usize = 4 * 1024 * 1024;
+
+/// The bound on the peak: the body beside the message parsed from it,
+/// plus the read buffer and the small allocations around them.
+const MAX_PEAK: usize = RAW_LEN * 2 + 64 * 1024;
+
+/// The bound on the peak over a response already held whole: the message
+/// parsed from its body, plus the small allocations around it, so that a
+/// second copy of the body fails it.
+const MAX_PEAK_HANDED: usize = RAW_LEN + 64 * 1024;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// The system allocator, counting the live bytes and their peak.
 struct Counting;
@@ -35,24 +55,6 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
 }
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Size of a read of the std client, and of a TLS record.
-const READ_LEN: usize = 16 * 1024;
-
-/// Size of the raw message read.
-const RAW_LEN: usize = 4 * 1024 * 1024;
-
-/// The bound on the peak: the body beside the message parsed from it,
-/// plus the read buffer and the small allocations around them.
-const MAX_PEAK: usize = RAW_LEN * 2 + 64 * 1024;
-
-/// The bound on the peak over a response already held whole: the message
-/// parsed from its body, plus the small allocations around it, so that a
-/// second copy of the body fails it.
-const MAX_PEAK_HANDED: usize = RAW_LEN + 64 * 1024;
 
 /// Read by io-http's layer by reads of 16 KiB as a stream gives them, and
 /// handed whole by a host answering `HttpSend` itself, a raw message of

@@ -1,3 +1,5 @@
+//! # Send-as delete
+//!
 //! Delete a Gmail send-as alias (`users.settings.sendAs.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.sendAs/delete>

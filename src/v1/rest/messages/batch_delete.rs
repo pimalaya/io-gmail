@@ -1,3 +1,5 @@
+//! # Message batch delete
+//!
 //! Batch-delete Gmail messages (`users.messages.batchDelete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/batchDelete>

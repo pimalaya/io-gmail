@@ -34,9 +34,11 @@
 //!    [`GmailClientAsync`](v1::client::GmailClientAsync) trait pair,
 //!    every method a default over `run`, with no std; and, under the
 //!    `std` feature (implying `client`),
-//!    [`GmailClientStd`](v1::client::GmailClientStd), io-http's blocking
-//!    client over pimalaya-stream's `NetHost`. The crate picks no TLS
-//!    provider: the application enables one on pimalaya-stream.
+//!    [`GmailClientStd`](v1::client::std::GmailClientStd), io-http's
+//!    blocking client over pimalaya-stream's `NetHost`, built with
+//!    [`GmailClientOptions`](v1::client::connect::GmailClientOptions).
+//!    The crate picks no TLS provider: the application enables one on
+//!    pimalaya-stream.
 //!
 //! ## Everything lives under v1
 //!
@@ -187,6 +189,4 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(all(test, feature = "client"))]
-mod script;
 pub mod v1;

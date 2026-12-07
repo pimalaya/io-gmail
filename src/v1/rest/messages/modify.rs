@@ -1,3 +1,5 @@
+//! # Message modify
+//!
 //! Modify Gmail message labels (`users.messages.modify`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/modify>

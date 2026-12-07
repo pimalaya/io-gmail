@@ -1,3 +1,5 @@
+//! # POP settings get
+//!
 //! Get the Gmail POP settings (`users.settings.getPop`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getPop>

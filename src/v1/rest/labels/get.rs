@@ -1,3 +1,5 @@
+//! # Label get
+//!
 //! Get a Gmail label (`users.labels.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/get>

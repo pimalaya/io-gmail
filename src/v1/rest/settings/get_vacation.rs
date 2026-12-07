@@ -1,3 +1,5 @@
+//! # Vacation settings get
+//!
 //! Get the Gmail vacation settings (`users.settings.getVacation`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/getVacation>

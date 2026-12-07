@@ -1,3 +1,5 @@
+//! # Draft list
+//!
 //! List the Gmail drafts (`users.drafts.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/list>

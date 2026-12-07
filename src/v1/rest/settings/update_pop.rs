@@ -1,3 +1,5 @@
+//! # POP settings update
+//!
 //! Update the Gmail POP settings (`users.settings.updatePop`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/updatePop>

@@ -1,3 +1,5 @@
+//! # Gmail history poll
+//!
 //! One round of a polling watch built on the history API.
 //!
 //! [`gmail_history_poll`] runs one round: without a cursor it takes the

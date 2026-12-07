@@ -1,3 +1,5 @@
+//! # Gmail history
+//!
 //! Gmail mailbox history (`users.history`): the incremental-sync delta
 //! since a given `historyId`.
 //!

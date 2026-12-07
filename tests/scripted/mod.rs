@@ -1,6 +1,7 @@
-//! Shared offline test helpers: hosts running a coroutine against canned
-//! answers, and canned HTTP response builders, so no test needs a
-//! network.
+//! # Scripted hosts
+//!
+//! Hosts running a coroutine against canned answers, and canned HTTP
+//! response builders, so no test needs a network.
 //!
 //! [`run`] runs a coroutine inside io-http's real layer over canned
 //! response bytes, giving the bytes it wrote; [`script`] answers each
@@ -18,7 +19,7 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_http::{
-    coroutine::{Http, HttpOutput, HttpYield},
+    coroutine::{Http, HttpOutput, HttpSendError, HttpYield},
     layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
@@ -178,6 +179,40 @@ pub fn refused<F: Future>(coroutine: F) -> Option<F::Output> {
     match pump.resume() {
         PumpState::Yielded { .. } => None,
         PumpState::Complete(output) => Some(output),
+    }
+}
+
+/// A reply to `HttpSend`: a response of `status` carrying `body`.
+pub fn send(status: u16, body: &[u8]) -> HttpOutput<'static> {
+    HttpOutput::Send(Ok(response(status, &[], body)))
+}
+
+/// A reply to `HttpSend`: a 200 carrying `body`.
+pub fn ok(body: &[u8]) -> HttpOutput<'static> {
+    send(200, body)
+}
+
+/// A reply to `HttpSend`: a response of `status` carrying `headers` and no
+/// body.
+pub fn send_with(status: u16, headers: &[(&str, &str)]) -> HttpOutput<'static> {
+    HttpOutput::Send(Ok(response(status, headers, b"")))
+}
+
+/// A reply to `HttpSend`: the host failed it.
+pub fn fail(err: HttpSendError) -> HttpOutput<'static> {
+    HttpOutput::Send(Err(err))
+}
+
+/// A response of `status` carrying `headers` and `body`.
+pub fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+    HttpResponse {
+        status: HttpStatusCode(status),
+        version: "HTTP/1.1".into(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.to_lowercase(), String::from(*value)))
+            .collect(),
+        body: body.to_vec(),
     }
 }
 

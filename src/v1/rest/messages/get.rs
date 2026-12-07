@@ -1,3 +1,5 @@
+//! # Message get
+//!
 //! Get a Gmail message (`users.messages.get`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/get>

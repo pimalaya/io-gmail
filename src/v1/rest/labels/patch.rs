@@ -1,3 +1,5 @@
+//! # Label patch
+//!
 //! Patch a Gmail label (`users.labels.patch`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/patch>

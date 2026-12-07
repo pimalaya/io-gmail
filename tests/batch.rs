@@ -1,9 +1,10 @@
-//! Offline batch tests: the batch coroutine runs against scripted
-//! `multipart/mixed` answers shaped like the ones Google sends,
-//! covering the request body, the matching of answers to calls and the
-//! per-call errors.
+//! # Batch
+//!
+//! The batch coroutine runs against scripted `multipart/mixed` answers
+//! shaped like the ones Google sends, covering the request body, the
+//! matching of answers to calls and the per-call errors.
 
-mod common;
+mod scripted;
 
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use url::Url;
 
-use common::{IO, batch_part, batch_response, http_response, json_response, refused, run};
+use crate::scripted::{IO, batch_part, batch_response, http_response, json_response, refused, run};
 
 const BOUNDARY: &str = "batch_7Tq1kZ0yAAQ_ABrG3kyLhb0AAAA";
 

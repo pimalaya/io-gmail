@@ -1,3 +1,5 @@
+//! # Draft send
+//!
 //! Send a Gmail draft (`users.drafts.send`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/send>

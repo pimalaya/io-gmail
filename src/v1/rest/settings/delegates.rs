@@ -1,3 +1,5 @@
+//! # Gmail delegates
+//!
 //! Gmail delegates (`users.settings.delegates`): list, get, create,
 //! delete.
 //!

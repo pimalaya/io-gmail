@@ -1,3 +1,5 @@
+//! # Vacation settings update
+//!
 //! Update the Gmail vacation settings (`users.settings.updateVacation`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/updateVacation>

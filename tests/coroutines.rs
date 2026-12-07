@@ -1,8 +1,9 @@
-//! Offline coroutine tests: every coroutine runs against a scripted
-//! in-memory HTTP response, covering request shape, response parsing
-//! and error surfacing.
+//! # Coroutines
+//!
+//! Every coroutine runs against a scripted in-memory HTTP response,
+//! covering request shape, response parsing and error surfacing.
 
-mod common;
+mod scripted;
 
 use std::time::Duration;
 
@@ -26,15 +27,25 @@ use io_gmail::v1::{
             GmailPopAccessWindow, GmailPopSettings, GmailVerificationStatus,
             filters::{GmailFilter, GmailFilterSizeComparison},
             forwarding_addresses::GmailForwardingAddress,
-            send_as::{GmailSecurityMode, GmailSendAs},
+            send_as::{GmailSecurityMode, GmailSendAs, GmailSmtpMsa},
         },
         users::get_profile::gmail_profile_get,
     },
-    send::{GmailApiError, GmailSendError, parse_api_error},
+    send::{
+        GmailApiError, GmailNoResponse, GmailSendError, gmail_api_url, gmail_request, gmail_send,
+        parse_api_error,
+    },
+};
+use io_http::{
+    coroutine::HttpSendError, rfc9110::request::HttpRequest, rfc9112::send::Http11SendError,
 };
 use secrecy::SecretString;
+use serde_json::Value;
 
-use common::{IO, empty_response, http_response, json_response, refused, run};
+use crate::scripted::{
+    IO, empty_response, fail, http_response, json_response, ok, refused, run, script, send,
+    send_with,
+};
 
 fn auth() -> SecretString {
     SecretString::from("Bearer fake-token")
@@ -642,10 +653,8 @@ fn tells_expired_history_cursor() {
 fn http_send_error_is_none_for_a_refusal() {
     use io_gmail::v1::{
         batch::{GmailBatchRequest, gmail_batch_with_url},
-        client::GmailClientError,
-        send::{gmail_request, gmail_send},
+        client::error::GmailClientError,
     };
-    use serde_json::Value;
     use url::Url;
 
     let url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/profile").unwrap();
@@ -661,4 +670,157 @@ fn http_send_error_is_none_for_a_refusal() {
     let (sent, _) = run(batch, &[]);
     let err = GmailClientError::from(sent.unwrap_err());
     assert!(err.http_send_error().is_none(), "{err:?}");
+}
+
+/// A GET request of the Gmail API at `path`.
+fn get(path: &[&str]) -> HttpRequest {
+    let auth = SecretString::from("Bearer fake-token");
+    let url = gmail_api_url(path).unwrap();
+    gmail_request(&auth, "GET", url).unwrap()
+}
+
+#[test]
+fn empty_and_dot_segments_are_refused() {
+    for id in ["", ".", ".."] {
+        let result = gmail_api_url(&["users", "me", "labels", id]);
+
+        assert!(
+            matches!(result, Err(GmailSendError::InvalidRequest(_))),
+            "id {id:?} got: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn segments_the_url_would_alter_are_refused() {
+    for id in [".\t.", "\n..", "Label\t_1", "Label_1\r\n"] {
+        let result = gmail_api_url(&["users", "me", "labels", id]);
+
+        assert!(
+            matches!(result, Err(GmailSendError::InvalidRequest(_))),
+            "id {id:?} got: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn each_segment_stays_one_path_segment() {
+    let url = gmail_api_url(&["users", "me", "labels", "Label_1?x=1#f/../2"]).unwrap();
+
+    assert_eq!(
+        url.as_str(),
+        "https://gmail.googleapis.com/gmail/v1/users/me/labels/Label_1%3Fx=1%23f%2F..%2F2"
+    );
+    assert_eq!(url.query(), None);
+    assert_eq!(url.fragment(), None);
+}
+
+/// The request asked is the one built, the host of its URL written by
+/// the host's serialiser.
+#[test]
+fn request_is_asked_as_built() {
+    let request = get(&["users", "me", "profile"]);
+    let run = script(gmail_send::<_, Value>(IO, request), vec![ok(b"{}")]);
+    let wire = run.wire();
+
+    assert!(
+        wire.starts_with("GET /gmail/v1/users/me/profile HTTP/1.1\r\n"),
+        "{wire}"
+    );
+    assert!(wire.contains("host: gmail.googleapis.com\r\n"), "{wire}");
+    assert!(
+        wire.contains("Authorization: Bearer fake-token\r\n"),
+        "{wire}"
+    );
+    assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
+}
+
+#[test]
+fn empty_success_body_reads_as_an_empty_object() {
+    let request = get(&["users", "me", "labels", "L1"]);
+    let run = script(
+        gmail_send::<_, GmailNoResponse>(IO, request),
+        vec![send(204, b"")],
+    );
+    assert_eq!(run.output.unwrap(), GmailNoResponse);
+
+    let request = get(&["users", "me", "labels", "L1"]);
+    let run = script(gmail_send::<_, Value>(IO, request), vec![send(200, b"")]);
+    assert_eq!(run.output.unwrap(), serde_json::json!({}));
+}
+
+/// A redirect is a value, never followed; neither its message nor its
+/// `Debug` holds the userinfo or the query of the URL it names.
+#[test]
+fn redirect_returns_unexpected_redirect() {
+    let location = "https://alice:hunter2@other.example.com/gmail/?token=s3cr3t";
+    let request = get(&["users", "me", "profile"]);
+    let reply = send_with(302, &[("Location", location)]);
+    let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
+    let err = run.output.unwrap_err();
+    let message = err.to_string();
+
+    assert!(
+        matches!(&err, GmailSendError::UnexpectedRedirect(url) if url.as_str() == location),
+        "{err:?}"
+    );
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(!message.contains("s3cr3t"), "{message}");
+    let shown = "https://[REDACTED]@other.example.com/gmail/?token=[REDACTED]";
+    assert!(message.ends_with(shown), "{message}");
+
+    let debug = format!("{err:?}");
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(!debug.contains("s3cr3t"), "{debug}");
+    assert!(debug.contains(shown), "{debug}");
+}
+
+/// A 3xx carrying no location reads as its status.
+#[test]
+fn redirect_without_location_returns_api_error() {
+    let request = get(&["users", "me", "profile"]);
+    let run = script(gmail_send::<_, Value>(IO, request), vec![send(302, b"")]);
+
+    assert_eq!(run.output.unwrap_err().status(), Some(302));
+}
+
+#[test]
+fn host_failure_returns_send_error() {
+    let request = get(&["users", "me", "profile"]);
+    let reply = fail(HttpSendError::Send(Http11SendError::Eof));
+    let run = script(gmail_send::<_, Value>(IO, request), vec![reply]);
+
+    assert!(matches!(
+        run.output.unwrap_err(),
+        GmailSendError::Send(HttpSendError::Send(Http11SendError::Eof))
+    ));
+}
+
+/// The token is checked where the request is built, before anything
+/// is asked.
+#[test]
+fn token_holding_a_control_character_is_refused() {
+    let auth = SecretString::from("Bearer fake\r\nX-Injected: 1");
+    let url = gmail_api_url(&["users", "me", "profile"]).unwrap();
+    let result = gmail_request(&auth, "GET", url);
+
+    assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
+}
+
+/// The `Debug` of an SMTP relay never shows its password, and says
+/// whether it holds one.
+#[test]
+fn smtp_msa_keeps_its_password_out_of_its_debug_output() {
+    let msa = GmailSmtpMsa {
+        host: String::from("smtp.example.com"),
+        port: 587,
+        username: Some(String::from("alice")),
+        password: Some(String::from("hunter2")),
+        security_mode: None,
+    };
+    let debug = format!("{msa:?}");
+
+    assert!(!debug.contains("hunter2"), "{debug}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    assert!(debug.contains("smtp.example.com"), "{debug}");
 }

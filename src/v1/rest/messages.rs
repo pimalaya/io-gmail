@@ -1,3 +1,5 @@
+//! # Gmail messages
+//!
 //! Gmail messages (`users.messages`), including attachments
 //! (`users.messages.attachments`).
 //!
@@ -34,6 +36,18 @@ pub mod send;
 pub mod trash;
 #[cfg(feature = "client")]
 pub mod untrash;
+
+/// The error returned by [`decode_raw`] when the input is not base64url.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GmailRawDecodeError;
+
+impl fmt::Display for GmailRawDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Gmail raw string is not base64url")
+    }
+}
+
+impl core::error::Error for GmailRawDecodeError {}
 
 /// A Gmail message resource.
 ///
@@ -72,18 +86,6 @@ pub struct GmailMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
 }
-
-/// The error returned by [`decode_raw`] when the input is not base64url.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct GmailRawDecodeError;
-
-impl fmt::Display for GmailRawDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Gmail raw string is not base64url")
-    }
-}
-
-impl core::error::Error for GmailRawDecodeError {}
 
 /// Decodes a base64url-encoded (URL-safe, no padding) raw string back
 /// into RFC 5322 message bytes.

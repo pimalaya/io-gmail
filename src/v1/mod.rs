@@ -1,4 +1,4 @@
-//! Gmail API v1.
+//! # Gmail API v1
 //!
 //! `rest` mirrors the REST resource tree (`users.*`); sibling modules
 //! add coroutines beyond it: `batch`, several REST calls in one HTTP

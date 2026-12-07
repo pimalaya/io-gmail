@@ -1,3 +1,5 @@
+//! # History list
+//!
 //! List the Gmail history records (`users.history.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.history/list>

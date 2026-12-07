@@ -1,3 +1,5 @@
+//! # Thread delete
+//!
 //! Delete a Gmail thread (`users.threads.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/delete>

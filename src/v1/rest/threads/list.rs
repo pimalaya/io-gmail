@@ -1,3 +1,5 @@
+//! # Thread list
+//!
 //! List the Gmail threads (`users.threads.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.threads/list>

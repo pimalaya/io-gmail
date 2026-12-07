@@ -1,3 +1,5 @@
+//! # Gmail labels
+//!
 //! Gmail labels (`users.labels`): list, get, create, patch, update,
 //! delete.
 //!

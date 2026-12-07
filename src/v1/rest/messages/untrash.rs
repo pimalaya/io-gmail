@@ -1,3 +1,5 @@
+//! # Message untrash
+//!
 //! Untrash a Gmail message (`users.messages.untrash`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/untrash>

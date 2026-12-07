@@ -1,3 +1,5 @@
+//! # Push stop
+//!
 //! Stop Gmail push notifications (`users.stop`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users/stop>

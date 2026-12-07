@@ -1,3 +1,5 @@
+//! # Delegate delete
+//!
 //! Delete a Gmail delegate (`users.settings.delegates.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/delete>

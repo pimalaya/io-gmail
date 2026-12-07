@@ -1,3 +1,5 @@
+//! # IMAP settings update
+//!
 //! Update the Gmail IMAP settings (`users.settings.updateImap`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings/updateImap>

@@ -1,3 +1,5 @@
+//! # Label create
+//!
 //! Create a Gmail label (`users.labels.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.labels/create>

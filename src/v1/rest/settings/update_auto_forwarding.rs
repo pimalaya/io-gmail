@@ -1,3 +1,5 @@
+//! # Auto-forwarding update
+//!
 //! Update the Gmail auto-forwarding settings
 //! (`users.settings.updateAutoForwarding`).
 //!

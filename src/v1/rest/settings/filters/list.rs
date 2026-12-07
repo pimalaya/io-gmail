@@ -1,3 +1,5 @@
+//! # Filter list
+//!
 //! List the Gmail filters (`users.settings.filters.list`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters/list>

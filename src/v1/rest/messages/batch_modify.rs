@@ -1,3 +1,5 @@
+//! # Message batch modify
+//!
 //! Batch-modify Gmail message labels (`users.messages.batchModify`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/batchModify>

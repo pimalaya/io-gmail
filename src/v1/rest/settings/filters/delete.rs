@@ -1,3 +1,5 @@
+//! # Filter delete
+//!
 //! Delete a Gmail filter (`users.settings.filters.delete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.filters/delete>

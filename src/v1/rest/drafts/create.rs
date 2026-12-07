@@ -1,3 +1,5 @@
+//! # Draft create
+//!
 //! Create a Gmail draft (`users.drafts.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/create>
