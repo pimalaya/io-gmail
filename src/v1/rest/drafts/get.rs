@@ -3,12 +3,11 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts/get>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 
 use crate::v1::{
-    query::to_field_pairs,
     rest::{drafts::GmailDraft, messages::GmailMessageFormat},
     send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
@@ -31,7 +30,7 @@ pub async fn gmail_draft_get<V: Yields<HttpSend>>(
 
     {
         let mut query = url.query_pairs_mut();
-        query.extend_pairs(to_field_pairs("format", &format)?);
+        query.extend_pairs(http_query_field_serialize("format", &format)?);
     }
 
     let request = gmail_request(http_auth, "GET", url)?;

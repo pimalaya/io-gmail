@@ -3,12 +3,11 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/import>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 
 use crate::v1::{
-    query::to_field_pairs,
     rest::messages::{GmailInternalDateSource, GmailMessage},
     send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
@@ -46,7 +45,7 @@ pub async fn gmail_message_import<V: Yields<HttpSend>>(
         let mut query = url.query_pairs_mut();
         let source = params.internal_date_source;
 
-        query.extend_pairs(to_field_pairs("internalDateSource", &source)?);
+        query.extend_pairs(http_query_field_serialize("internalDateSource", &source)?);
 
         if params.deleted {
             query.append_pair("deleted", "true");

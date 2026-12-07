@@ -5,13 +5,15 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_is_false, http_query_serialize},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{
-    query::{is_false, to_query_pairs},
     rest::threads::GmailThreadSummary,
     send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
@@ -29,7 +31,7 @@ pub struct GmailThreadListParams<'a> {
     /// Page token from a previous listing response.
     pub page_token: Option<&'a str>,
     /// Whether to include threads from SPAM and TRASH.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub include_spam_trash: bool,
 }
 
@@ -62,7 +64,8 @@ pub async fn gmail_thread_list<V: Yields<HttpSend>>(
     trace!("params: {params:?}");
 
     let mut url = gmail_api_url(&["users", user_id, "threads"])?;
-    url.query_pairs_mut().extend_pairs(to_query_pairs(params)?);
+    url.query_pairs_mut()
+        .extend_pairs(http_query_serialize(params)?);
 
     let request = gmail_request(http_auth, "GET", url)?;
 

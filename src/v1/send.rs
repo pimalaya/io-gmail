@@ -45,6 +45,7 @@ use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
     rfc3986::{
         path::{HttpUrlBuildError, http_url_build},
+        query::HttpQuerySerializeError,
         redact::HttpUrlLog,
     },
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
@@ -54,8 +55,6 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use url::Url;
-
-use crate::v1::query::GmailQueryError;
 
 /// Base URL of the Gmail REST API v1.
 pub const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/";
@@ -218,8 +217,8 @@ impl GmailSendError {
     }
 }
 
-impl From<GmailQueryError> for GmailSendError {
-    fn from(err: GmailQueryError) -> Self {
+impl From<HttpQuerySerializeError> for GmailSendError {
+    fn from(err: HttpQuerySerializeError) -> Self {
         Self::InvalidRequest(err.to_string())
     }
 }

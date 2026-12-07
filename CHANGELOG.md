@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `v1::client::IO`, the vocabulary token every client method runs with.
 - Added `GmailClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain, `None` for a request refused before any byte of it was sent (`HttpSendError::is_refused`).
 
+### Removed
+
+- **BREAKING**: Removed the `v1::query` module for io-http's `rfc3986::query`, the family's one query serializer: `to_query_pairs` is `http_query_serialize`, `to_field_pairs` is `http_query_field_serialize`, `is_false` is `http_query_is_false` and `GmailQueryError` is `HttpQuerySerializeError`, which still converts into `GmailSendError::InvalidRequest`. `client` enables `io-http/serde`. No request changes on the wire.
+
 ### Fixed
 
 - Fixed `cargo build --no-default-features --all-targets`: each integration test declares the feature it needs.

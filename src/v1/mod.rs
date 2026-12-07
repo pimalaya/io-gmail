@@ -11,8 +11,6 @@ pub mod batch;
 pub mod client;
 #[cfg(feature = "client")]
 pub mod history_poll;
-#[cfg(feature = "client")]
-pub mod query;
 pub mod rest;
 #[cfg(feature = "client")]
 pub mod send;

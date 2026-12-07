@@ -9,7 +9,7 @@ use std::pin::pin;
 
 use arbitrary::Arbitrary;
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
 };
@@ -92,7 +92,7 @@ fuzz_target!(|input: Input| {
 
     let auth = SecretString::from("Bearer token");
     let batch = pin!(gmail_batch::<_, Value>(Io::<Http>::new(), &auth, &requests));
-    let mut pump = Pump::<Http, _, _>::new(batch, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(batch, ReadBufferNone::default());
 
     let responses = loop {
         match pump.resume() {

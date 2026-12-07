@@ -87,7 +87,7 @@
 //! `&GmailMessage`), so a `Default` resource with a few fields set
 //! serializes cleanly. Enum-valued wire strings are typed enums. List
 //! methods take borrowed `*Params` structs flattened into query pairs
-//! by [`v1::query::to_query_pairs`], a tiny `no_std` serde serializer
+//! by io-http's `http_query_serialize`, a `no_std` serde serializer
 //! that emits the repeated-key sequences Gmail expects.
 //!
 //! ## Batching
@@ -140,7 +140,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -167,7 +167,7 @@
 //!
 //! let auth = SecretString::from("Bearer token");
 //! let coroutine = pin!(gmail_profile_get(Io::<Http>::new(), &auth, "me"));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 //!
 //! let profile = loop {
 //!     match pump.resume() {

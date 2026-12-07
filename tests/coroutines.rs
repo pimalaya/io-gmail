@@ -7,7 +7,6 @@ mod common;
 use std::time::Duration;
 
 use io_gmail::v1::{
-    query::{is_false, to_field_pairs, to_query_pairs},
     rest::{
         history::{
             GmailHistoryType,
@@ -332,65 +331,6 @@ fn refuses_raw_messages_outside_base64url() {
     assert!(decode_raw("SGVs!bG8").is_err());
 }
 
-/// None and the false flag vanish; the slice expands into one repeated key
-/// per element; field names come from the serde rename.
-#[test]
-fn serializes_params_into_query_pairs() {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Params<'a> {
-        q: Option<&'a str>,
-        page_token: Option<&'a str>,
-        label_ids: &'a [&'a str],
-        max_results: Option<u32>,
-        #[serde(skip_serializing_if = "is_false")]
-        include_spam_trash: bool,
-    }
-
-    let params = Params {
-        q: Some("is:unread"),
-        page_token: None,
-        label_ids: &["INBOX", "UNREAD"],
-        max_results: Some(10),
-        include_spam_trash: false,
-    };
-
-    let pairs = to_query_pairs(&params).unwrap();
-
-    assert_eq!(
-        pairs,
-        vec![
-            ("q".to_string(), "is:unread".to_string()),
-            ("labelIds".to_string(), "INBOX".to_string()),
-            ("labelIds".to_string(), "UNREAD".to_string()),
-            ("maxResults".to_string(), "10".to_string()),
-        ],
-    );
-}
-
-#[test]
-fn refuses_params_it_cannot_flatten() {
-    #[derive(serde::Serialize)]
-    struct Nested {
-        q: &'static str,
-    }
-
-    #[derive(serde::Serialize)]
-    struct Params {
-        q: &'static str,
-        nested: Nested,
-    }
-
-    let params = Params {
-        q: "is:unread",
-        nested: Nested { q: "is:read" },
-    };
-
-    assert!(to_query_pairs(&params).is_err());
-    assert!(to_query_pairs("is:unread").is_err());
-    assert!(to_field_pairs("q", &params).is_err());
-}
-
 fn api_error(response: &[u8]) -> GmailSendError {
     let (ret, _) = run(gmail_label_list(IO, &auth(), "me"), response);
     ret.unwrap_err()
@@ -569,6 +509,22 @@ fn lists_account_messages() {
     assert_eq!(out.messages[0].id, "18c2f0a1");
     assert_eq!(out.messages[0].thread_id.as_deref(), Some("18c2f0a0"));
     assert_eq!(out.next_page_token.as_deref(), Some("page-2"));
+}
+
+/// A listing with no parameter set keeps the bare `?` of its URL.
+#[test]
+fn lists_messages_without_parameters_on_a_bare_query() {
+    let response = json_response("HTTP/1.1 200 OK", r#"{"resultSizeEstimate":0}"#);
+    let params = GmailMessageListParams::default();
+    let (ret, written) = run(gmail_message_list(IO, &auth(), "me", &params), &response);
+
+    let request = String::from_utf8_lossy(&written);
+    assert!(
+        request.starts_with("GET /gmail/v1/users/me/messages? HTTP/1.1\r\n"),
+        "got: {request}"
+    );
+
+    assert!(ret.unwrap().messages.is_empty());
 }
 
 #[test]

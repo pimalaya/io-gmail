@@ -3,13 +3,12 @@
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/get>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::to_field_pairs,
     rest::messages::{GmailMessage, GmailMessageFormat},
     send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
@@ -56,7 +55,7 @@ pub fn gmail_message_get_url(
 
     {
         let mut query = url.query_pairs_mut();
-        query.extend_pairs(to_field_pairs("format", &format)?);
+        query.extend_pairs(http_query_field_serialize("format", &format)?);
 
         if matches!(format, GmailMessageFormat::Metadata) {
             for header in metadata_headers {

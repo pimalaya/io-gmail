@@ -35,12 +35,12 @@ Every request builder (`gmail_request`, `gmail_request_json`, `gmail_request_wit
 - THEN it fails with `InvalidRequest` and no request is asked
 
 ### Requirement: Query parameters are written whole or the request is refused
-`to_query_pairs` and `to_field_pairs` SHALL fail with `GmailQueryError` on a value they cannot flatten (anything but a flat struct of scalars, options and sequences), and SHALL NOT return the pairs gathered before the failure. A coroutine SHALL return that failure as `GmailSendError::InvalidRequest` and SHALL NOT ask the request without its parameters.
+Query parameters SHALL be flattened by io-http's `http_query_serialize` and `http_query_field_serialize` (`io_http::rfc3986::query`, the family's one serializer, which `client` turns on through `io-http/serde`): the crate SHALL hold no serializer of its own. They fail with `HttpQuerySerializeError` on a value they cannot flatten (anything but a flat struct of scalars, options and sequences), returning none of the pairs gathered before the failure. A coroutine SHALL return that failure as `GmailSendError::InvalidRequest`, whose message holds the cause once, and SHALL NOT ask the request without its parameters. A listing with no parameter set SHALL keep the bare `?` its URL has always carried.
 
-#### Scenario: A params struct holding a nested struct
-- GIVEN a params struct with a scalar field and a nested struct field
-- WHEN `to_query_pairs` serializes it
-- THEN it fails, rather than returning no pair at all
+#### Scenario: A message listing with no parameter
+- GIVEN `GmailMessageListParams::default()`
+- WHEN `gmail_message_list` runs for the user `me`
+- THEN its request line is `GET /gmail/v1/users/me/messages? HTTP/1.1`
 
 ### Requirement: Every method is an async fn asking HttpSend
 Every coroutine SHALL be a plain `async fn` on io-free, named `gmail_` then its resource and method in snake case (`gmail_label_get` for `users.labels.get`), taking `Io<V>` then its arguments, and SHALL bound its vocabulary by `Yields<HttpSend>` only, so that a host answers it with io-http's layer or with an HTTP stack of its own. Every call SHALL go through one exchange, `gmail_send` (the batch through `gmail_exchange`, which `gmail_send` runs), asking one `HttpSend` with the default `NetProfile` and body bound; a coroutine failing before its request (an id refused, a body that does not serialise, a token refused, an invalid batch) SHALL ask nothing. No output SHALL carry `keep_alive`: connections are the host's.

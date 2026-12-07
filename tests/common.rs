@@ -12,7 +12,7 @@
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
@@ -128,7 +128,7 @@ impl<T> Run<T> {
 /// `RedirectDecide` reply only when it decides otherwise.
 pub fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run<F::Output> {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
     let mut replies = replies.into_iter().peekable();
     let mut asked = Vec::new();
 
@@ -173,7 +173,7 @@ pub fn script<F: Future>(coroutine: F, replies: Vec<HttpOutput<'static>>) -> Run
 /// `None` when it asks a request.
 pub fn refused<F: Future>(coroutine: F) -> Option<F::Output> {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
     match pump.resume() {
         PumpState::Yielded { .. } => None,
