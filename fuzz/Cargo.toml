@@ -17,7 +17,7 @@ libfuzzer-sys = "0.4"
 serde_json = "1"
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
 io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
 
 [[bin]]
