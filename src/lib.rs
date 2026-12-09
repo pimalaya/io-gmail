@@ -53,7 +53,7 @@
 //!     net: io_free_hosts::net::std;
 //! }
 //!
-//! let mut app = App::new(&net_view);
+//! let mut app = App::new(&config);
 //! let mut session = GmailSession::new(SecretString::from("Bearer token"));
 //! let profile = app.gmail_profile_get(&mut session)?;
 //! ```
