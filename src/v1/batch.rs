@@ -33,16 +33,16 @@
 //! Reading the metadata of a page of listed messages, then sorting the
 //! answers into read, gone and to retry:
 //!
-//! ```rust,no_run
+//! ```rust,ignore
+//! use io_free::run::Run;
 //! use io_gmail::v1::{
-//!     batch::GmailBatchRequest,
-//!     client::{GmailClient, std::GmailClientStd},
+//!     batch::{GmailBatchRequest, gmail_batch},
+//!     client::GmailSession,
 //!     rest::messages::{GmailMessage, GmailMessageFormat},
 //! };
 //! use secrecy::SecretString;
 //!
-//! let http_auth = SecretString::from("Bearer token");
-//! let mut client = GmailClientStd::new(http_auth, Default::default());
+//! let mut session = GmailSession::new(SecretString::from("Bearer token"));
 //! let ids = ["18c2f0a1b2c3d4e5", "18c2f0a1b2c3d4e6"];
 //! let requests = ids
 //!     .iter()
@@ -51,10 +51,13 @@
 //!         let format = GmailMessageFormat::Metadata;
 //!         GmailBatchRequest::message_get(*id, "me", id, format, &headers)
 //!     })
-//!     .collect::<Result<Vec<_>, _>>()
-//!     .unwrap();
+//!     .collect::<Result<Vec<_>, _>>()?;
 //!
-//! let responses = client.batch::<GmailMessage>(&requests).unwrap();
+//! let responses = app.run(|io| {
+//!     session.run(io, async move |http, auth, _| {
+//!         gmail_batch::<_, GmailMessage>(http, auth, &requests).await
+//!     })
+//! })?;
 //!
 //! for response in responses {
 //!     match response.result {

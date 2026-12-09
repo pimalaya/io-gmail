@@ -648,19 +648,15 @@ fn tells_expired_history_cursor() {
 /// A request the layer refuses before any byte of it was sent (a method
 /// that is no token, a scheme it does not speak) is no failure of the
 /// exchange: `http_send_error` gives `None` for it.
-#[cfg(feature = "std")]
 #[test]
 fn http_send_error_is_none_for_a_refusal() {
-    use io_gmail::v1::{
-        batch::{GmailBatchRequest, gmail_batch_with_url},
-        client::error::GmailClientError,
-    };
+    use io_gmail::v1::batch::{GmailBatchRequest, gmail_batch_with_url};
     use url::Url;
 
     let url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/profile").unwrap();
     let request = gmail_request(&auth(), "GE T", url).unwrap();
     let (sent, _) = run(gmail_send::<_, Value>(IO, request), &[]);
-    let err = GmailClientError::from(sent.unwrap_err());
+    let err = sent.unwrap_err();
     assert!(err.http_send_error().is_none(), "{err:?}");
 
     let url = Url::parse("ftp://gmail.googleapis.com/batch/gmail/v1").unwrap();
@@ -668,7 +664,7 @@ fn http_send_error_is_none_for_a_refusal() {
     let auth = auth();
     let batch = gmail_batch_with_url::<_, Value>(IO, &auth, url, &requests);
     let (sent, _) = run(batch, &[]);
-    let err = GmailClientError::from(sent.unwrap_err());
+    let err = sent.unwrap_err();
     assert!(err.http_send_error().is_none(), "{err:?}");
 }
 

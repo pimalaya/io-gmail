@@ -9,23 +9,22 @@
 //! the caller to resync in full. Each round gives the cursor to run the
 //! next one from.
 //!
-//! Neither the coroutine nor the clients wait: the caller runs the next
-//! round, with [`gmail_history_poll`] or `history_poll` of the client
-//! traits ([`GmailClient`], [`GmailClientAsync`]), from the cursor the
-//! last one gave, [`GMAIL_HISTORY_POLL_INTERVAL`] later or when it sees
-//! fit.
+//! Neither the coroutine nor the commands wait: the caller runs the next
+//! round, with [`gmail_history_poll`] or the `gmail_history_poll` command
+//! of [`GmailRun`] and [`GmailRunAsync`], from the cursor the last one
+//! gave, [`GMAIL_HISTORY_POLL_INTERVAL`] later or when it sees fit.
 //!
 //! Gmail sync guide: <https://developers.google.com/gmail/api/guides/sync>
 //!
-//! [`GmailClient`]: crate::v1::client::GmailClient
-//! [`GmailClientAsync`]: crate::v1::client::GmailClientAsync
+//! [`GmailRun`]: crate::v1::client::GmailRun
+//! [`GmailRunAsync`]: crate::v1::client::GmailRunAsync
 
 use core::{fmt, time::Duration};
 
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::coroutine::{HttpSend, HttpSendError};
 use log::{debug, trace};
 use secrecy::SecretString;
 
@@ -60,6 +59,18 @@ pub enum GmailHistoryPollError {
     TooManyPages,
     /// The listing answered with the page token it was asked for.
     RepeatedPageToken,
+}
+
+impl GmailHistoryPollError {
+    /// The HTTP exchange failure of the exchange that failed the round,
+    /// as [`GmailSendError::http_send_error`] finds it, `None` for every
+    /// other variant.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        match self {
+            Self::Send(err) => err.http_send_error(),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for GmailHistoryPollError {

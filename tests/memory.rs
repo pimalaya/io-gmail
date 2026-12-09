@@ -17,7 +17,7 @@ use secrecy::SecretString;
 
 use crate::scripted::{IO, json, json_response, layered, script};
 
-/// Size of a read of the std client, and of a TLS record.
+/// Size of a socket read of a std net module, and of a TLS record.
 const READ_LEN: usize = 16 * 1024;
 
 /// Size of the raw message read.

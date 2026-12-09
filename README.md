@@ -2,10 +2,10 @@
 
 Gmail REST API client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Gmail REST logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
-- **Client**: the `GmailClient` and `GmailClientAsync` trait pair, every method a default over one `run` (`client` feature, no std), and `GmailClientStd`, a blocking client keeping one connection per origin (`std` feature, enabled by default)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole Gmail API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
+- High-level **commands**: `GmailRun` and `GmailRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GmailSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -26,7 +26,7 @@ This library is composed of 2 feature-gated layers:
 - **Batching**: up to 100 read calls in one HTTP request (Google advises 50 or fewer for Gmail), each answer matched back to its call with its own result, so throttled calls are retried alone and gone messages dropped.
 - **Poll-based mailbox watching**: one round of a watch built on the history API, giving the next history cursor with one Gmail-native diff, or the current cursor when the one given expired; the caller waits between rounds.
 - **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
-- **Client**: a trait pair exposing one method per Gmail REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Commands** (requires `client` feature): `GmailRun` and `GmailRunAsync`, every Gmail REST method as a command of the application's catalogue, the connections of a session kept alive from command to command. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 
 > [!TIP]
 > I/O Gmail is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gmail/latest/features).
@@ -53,6 +53,26 @@ The coroutines mirror the [Gmail REST API v1 reference](https://developers.googl
 On top of the plain methods, a batch coroutine sends many read calls (messages.get, or any other GET of the table) in one request to the [batch endpoint](https://developers.google.com/gmail/api/guides/batch), and a composed coroutine chains getProfile, history.list and messages.get into one round of a poll-based mailbox watch, the polling alternative to the Pub/Sub push of watch and stop.
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `GmailRun` on it, lending each a `GmailSession` that holds the credential, the mailbox owner and the connections kept from command to command:
+
+```rust,ignore
+use io_gmail::v1::client::{GmailRun, GmailSession};
+use secrecy::SecretString;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let mut session = GmailSession::new(SecretString::from("Bearer token"));
+
+let profile = app.gmail_profile_get(&mut session)?;
+let labels = app.gmail_label_list(&mut session)?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `GmailRunAsync`, each a `Send` future. A coroutine generic over its response (`gmail_send`, `gmail_batch`) runs through `GmailSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-gmail/latest/io_gmail).
 

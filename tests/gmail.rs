@@ -39,8 +39,6 @@
 //! The settings and the Pub/Sub `watch` are deliberately left out: the
 //! former change the whole mailbox, the latter needs a Pub/Sub topic.
 
-#![cfg(feature = "std")]
-
 use core::fmt::Debug;
 
 use std::{
@@ -51,8 +49,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free_hosts::net::view::NetView;
 use io_gmail::v1::{
-    client::{GmailClient, connect::GmailClientOptions, std::GmailClientStd},
+    client::{GmailRun, GmailSession},
     history_poll::GmailHistoryPollEvent,
     rest::{
         drafts::{GmailDraft, list::GmailDraftListParams},
@@ -67,16 +66,21 @@ use io_gmail::v1::{
     },
 };
 use io_oauth::{
-    client::{Oauth20Client, Oauth20ClientStd},
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::net::NetHost;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    time: io_free_hosts::time::std;
+}
 
 /// The scope the test needs: full access to the mailbox, the one Gmail
 /// scope that covers labels, sending and permanent deletion.
@@ -96,6 +100,17 @@ const DATE_MILLIS: &str = "1767225600000";
 const ATTACHMENT: &[u8] = b"io-gmail attachment\n";
 const ATTACHMENT_BASE64: &str = "aW8tZ21haWwgYXR0YWNobWVudAo=";
 
+/// How long a socket operation waits for Google: a server gone silent
+/// fails the request rather than blocking the run.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A catalogue over the std net module, and the session its commands
+/// are lent.
+struct Live {
+    app: App<'static>,
+    session: GmailSession,
+}
+
 /// Runs every scenario on one client, then cleans up whatever the run
 /// left. A message sent to the mailbox itself is delivered back a moment
 /// later, and lands as a new message when the run deleted the sent one by
@@ -110,7 +125,8 @@ fn gmail() {
     let mut leftovers = Leftovers::default();
 
     let start_history_id = client
-        .profile_get()
+        .app
+        .gmail_profile_get(&mut client.session)
         .expect("profile get")
         .history_id
         .expect("profile should expose a history id");
@@ -129,13 +145,13 @@ fn gmail() {
         },
         |client, leftovers| {
             for id in &leftovers.drafts {
-                if let Err(err) = client.draft_delete(id) {
+                if let Err(err) = client.app.gmail_draft_delete(&mut client.session, id) {
                     report_leftover("draft", id, &err);
                 }
             }
 
             for id in &leftovers.messages {
-                if let Err(err) = client.message_delete(id) {
+                if let Err(err) = client.app.gmail_message_delete(&mut client.session, id) {
                     report_leftover("message", id, &err);
                 }
             }
@@ -144,19 +160,23 @@ fn gmail() {
                 thread::sleep(Duration::from_secs(3));
 
                 let history = client
-                    .history_list(&GmailHistoryListParams {
-                        start_history_id: &start_history_id,
-                        history_types: &[GmailHistoryType::MessageAdded],
-                        max_results: Some(500),
-                        ..Default::default()
-                    })
+                    .app
+                    .gmail_history_list(
+                        &mut client.session,
+                        &GmailHistoryListParams {
+                            start_history_id: &start_history_id,
+                            history_types: &[GmailHistoryType::MessageAdded],
+                            max_results: Some(500),
+                            ..Default::default()
+                        },
+                    )
                     .expect("history list");
 
                 for added in history.history.iter().flat_map(|r| &r.messages_added) {
                     let id = &added.message.id;
 
                     if subject(client, id).is_some_and(|s| s.starts_with(&tag))
-                        && let Err(err) = client.message_delete(id)
+                        && let Err(err) = client.app.gmail_message_delete(&mut client.session, id)
                     {
                         report_leftover("message", id, &err);
                     }
@@ -164,7 +184,7 @@ fn gmail() {
             }
 
             if let Some(id) = &leftovers.label
-                && let Err(err) = client.label_delete(id)
+                && let Err(err) = client.app.gmail_label_delete(&mut client.session, id)
             {
                 report_leftover("label", id, &err);
             }
@@ -173,8 +193,11 @@ fn gmail() {
 }
 
 /// Reads the profile of the borrowed mailbox and returns its address.
-fn profile(client: &mut GmailClientStd) -> String {
-    let profile = client.profile_get().expect("profile get");
+fn profile(client: &mut Live) -> String {
+    let profile = client
+        .app
+        .gmail_profile_get(&mut client.session)
+        .expect("profile get");
     assert!(
         !profile.email_address.is_empty(),
         "profile should expose an email address"
@@ -189,43 +212,61 @@ fn profile(client: &mut GmailClientStd) -> String {
 
 /// Creates, reads, renames and patches the test label, and returns its
 /// id.
-fn labels(client: &mut GmailClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
-    let labels = client.label_list().expect("labels list");
+fn labels(client: &mut Live, tag: &str, leftovers: &mut Leftovers) -> String {
+    let labels = client
+        .app
+        .gmail_label_list(&mut client.session)
+        .expect("labels list");
     assert!(
         labels.labels.iter().any(|label| label.id == "INBOX"),
         "labels list should contain the INBOX system label"
     );
 
     let label = client
-        .label_create(&GmailLabel {
-            name: tag.to_owned(),
-            ..Default::default()
-        })
+        .app
+        .gmail_label_create(
+            &mut client.session,
+            &GmailLabel {
+                name: tag.to_owned(),
+                ..Default::default()
+            },
+        )
         .expect("label create");
     let id = label.id.clone();
     leftovers.label = Some(id.clone());
     assert_eq!(label.name, tag, "created label name mismatch");
 
-    let fetched = client.label_get(&id).expect("label get");
+    let fetched = client
+        .app
+        .gmail_label_get(&mut client.session, &id)
+        .expect("label get");
     assert_eq!(fetched.id, id, "label get id mismatch");
 
     let renamed_name = format!("{tag}-renamed");
     let renamed = client
-        .label_update(&GmailLabel {
-            id: id.clone(),
-            name: renamed_name.clone(),
-            ..Default::default()
-        })
+        .app
+        .gmail_label_update(
+            &mut client.session,
+            &GmailLabel {
+                id: id.clone(),
+                name: renamed_name.clone(),
+                ..Default::default()
+            },
+        )
         .expect("label update");
     assert_eq!(renamed.name, renamed_name, "label rename not reflected");
 
     let patched = client
-        .label_patch(&GmailLabel {
-            id: id.clone(),
-            label_list_visibility: Some(GmailLabelListVisibility::LabelHide),
-            message_list_visibility: Some(GmailMessageListVisibility::Hide),
-            ..Default::default()
-        })
+        .app
+        .gmail_label_patch(
+            &mut client.session,
+            &GmailLabel {
+                id: id.clone(),
+                label_list_visibility: Some(GmailLabelListVisibility::LabelHide),
+                message_list_visibility: Some(GmailMessageListVisibility::Hide),
+                ..Default::default()
+            },
+        )
         .expect("label patch");
     assert_eq!(
         patched.label_list_visibility,
@@ -242,7 +283,7 @@ fn labels(client: &mut GmailClientStd, tag: &str, leftovers: &mut Leftovers) -> 
 /// Sends a message with an attachment to the mailbox itself, reads it
 /// and its attachment back, labels, lists, trashes and untrashes it.
 fn messages(
-    client: &mut GmailClientStd,
+    client: &mut Live,
     email: &str,
     tag: &str,
     label_id: &str,
@@ -250,16 +291,21 @@ fn messages(
 ) -> GmailMessageId {
     let eml = eml_with_attachment(email, &format!("{tag} sent"));
     let sent = client
-        .message_send(&GmailMessage {
-            raw: Some(encode_raw(eml.as_bytes())),
-            ..Default::default()
-        })
+        .app
+        .gmail_message_send(
+            &mut client.session,
+            &GmailMessage {
+                raw: Some(encode_raw(eml.as_bytes())),
+                ..Default::default()
+            },
+        )
         .expect("message send");
     let id = sent.id.clone();
     leftovers.messages.push(id.clone());
 
     let message = client
-        .message_get(&id, GmailMessageFormat::Full, &[])
+        .app
+        .gmail_message_get(&mut client.session, &id, GmailMessageFormat::Full, &[])
         .expect("message get");
     assert_eq!(message.id, id, "message get id mismatch");
 
@@ -272,7 +318,8 @@ fn messages(
         .expect("the attachment part carries an attachment id");
 
     let attachment = client
-        .attachment_get(&id, &attachment_id)
+        .app
+        .gmail_attachment_get(&mut client.session, &id, &attachment_id)
         .expect("attachment get");
     let data = attachment.data.expect("the attachment carries its data");
     assert_eq!(
@@ -281,7 +328,8 @@ fn messages(
     );
 
     let labelled = client
-        .message_modify(&id, &[label_id.to_owned()], &[])
+        .app
+        .gmail_message_modify(&mut client.session, &id, &[label_id.to_owned()], &[])
         .expect("message modify add");
     assert!(
         labelled.label_ids.iter().any(|l| l == label_id),
@@ -289,7 +337,8 @@ fn messages(
     );
 
     let unlabelled = client
-        .message_modify(&id, &[], &[label_id.to_owned()])
+        .app
+        .gmail_message_modify(&mut client.session, &id, &[], &[label_id.to_owned()])
         .expect("message modify remove");
     assert!(
         !unlabelled.label_ids.iter().any(|l| l == label_id),
@@ -297,25 +346,35 @@ fn messages(
     );
 
     let listed = client
-        .message_list(&GmailMessageListParams {
-            q: Some("subject:io-gmail"),
-            max_results: Some(10),
-            include_spam_trash: true,
-            ..Default::default()
-        })
+        .app
+        .gmail_message_list(
+            &mut client.session,
+            &GmailMessageListParams {
+                q: Some("subject:io-gmail"),
+                max_results: Some(10),
+                include_spam_trash: true,
+                ..Default::default()
+            },
+        )
         .expect("messages list");
     assert!(
         listed.messages.iter().any(|m| m.id == id),
         "messages list should surface the sent message"
     );
 
-    let trashed = client.message_trash(&id).expect("message trash");
+    let trashed = client
+        .app
+        .gmail_message_trash(&mut client.session, &id)
+        .expect("message trash");
     assert!(
         trashed.label_ids.iter().any(|l| l == "TRASH"),
         "trashed message should carry the TRASH label"
     );
 
-    let untrashed = client.message_untrash(&id).expect("message untrash");
+    let untrashed = client
+        .app
+        .gmail_message_untrash(&mut client.session, &id)
+        .expect("message untrash");
     assert!(
         !untrashed.label_ids.iter().any(|l| l == "TRASH"),
         "untrashed message should no longer carry the TRASH label"
@@ -329,12 +388,7 @@ fn messages(
 ///
 /// The thread is found by label rather than by query, since a label
 /// applies at once while the search index lags behind.
-fn threads(
-    client: &mut GmailClientStd,
-    sent: &GmailMessageId,
-    label_id: &str,
-    leftovers: &mut Leftovers,
-) {
+fn threads(client: &mut Live, sent: &GmailMessageId, label_id: &str, leftovers: &mut Leftovers) {
     let thread_id = sent
         .thread_id
         .as_deref()
@@ -342,15 +396,20 @@ fn threads(
     let label_ids = [label_id.to_owned()];
 
     client
-        .thread_modify(thread_id, &label_ids, &[])
+        .app
+        .gmail_thread_modify(&mut client.session, thread_id, &label_ids, &[])
         .expect("thread modify add");
 
     let listed = client
-        .thread_list(&GmailThreadListParams {
-            label_ids: &label_ids,
-            max_results: Some(10),
-            ..Default::default()
-        })
+        .app
+        .gmail_thread_list(
+            &mut client.session,
+            &GmailThreadListParams {
+                label_ids: &label_ids,
+                max_results: Some(10),
+                ..Default::default()
+            },
+        )
         .expect("threads list");
     assert!(
         listed.threads.iter().any(|t| t.id == thread_id),
@@ -358,7 +417,13 @@ fn threads(
     );
 
     let thread = client
-        .thread_get(thread_id, GmailMessageFormat::Minimal, &[])
+        .app
+        .gmail_thread_get(
+            &mut client.session,
+            thread_id,
+            GmailMessageFormat::Minimal,
+            &[],
+        )
         .expect("thread get");
     let message = thread
         .messages
@@ -371,10 +436,14 @@ fn threads(
     );
 
     client
-        .thread_modify(thread_id, &[], &label_ids)
+        .app
+        .gmail_thread_modify(&mut client.session, thread_id, &[], &label_ids)
         .expect("thread modify remove");
 
-    let trashed = client.thread_trash(thread_id).expect("thread trash");
+    let trashed = client
+        .app
+        .gmail_thread_trash(&mut client.session, thread_id)
+        .expect("thread trash");
     assert!(
         trashed
             .messages
@@ -383,9 +452,15 @@ fn threads(
         "every message of a trashed thread carries the TRASH label"
     );
 
-    client.thread_untrash(thread_id).expect("thread untrash");
+    client
+        .app
+        .gmail_thread_untrash(&mut client.session, thread_id)
+        .expect("thread untrash");
 
-    client.thread_delete(thread_id).expect("thread delete");
+    client
+        .app
+        .gmail_thread_delete(&mut client.session, thread_id)
+        .expect("thread delete");
     leftovers.forget_message(&sent.id);
 }
 
@@ -397,14 +472,15 @@ fn threads(
 /// (the answered one may 404 right after), so both messages are found back
 /// by subject among the ones the history reports added.
 fn insert_and_import(
-    client: &mut GmailClientStd,
+    client: &mut Live,
     email: &str,
     tag: &str,
     label_id: &str,
     leftovers: &mut Leftovers,
 ) {
     let start_history_id = client
-        .profile_get()
+        .app
+        .gmail_profile_get(&mut client.session)
         .expect("profile get")
         .history_id
         .expect("profile should expose a history id");
@@ -417,7 +493,13 @@ fn insert_and_import(
         ..Default::default()
     };
     client
-        .message_insert(&message, Some(GmailInternalDateSource::DateHeader), false)
+        .app
+        .gmail_message_insert(
+            &mut client.session,
+            &message,
+            Some(GmailInternalDateSource::DateHeader),
+            false,
+        )
         .expect("message insert");
 
     let message = GmailMessage {
@@ -428,7 +510,9 @@ fn insert_and_import(
         ..Default::default()
     };
     client
-        .message_import(
+        .app
+        .gmail_message_import(
+            &mut client.session,
             &message,
             GmailMessageImportParams {
                 internal_date_source: Some(GmailInternalDateSource::DateHeader),
@@ -439,11 +523,15 @@ fn insert_and_import(
         .expect("message import");
 
     let history = client
-        .history_list(&GmailHistoryListParams {
-            start_history_id: &start_history_id,
-            history_types: &[GmailHistoryType::MessageAdded],
-            ..Default::default()
-        })
+        .app
+        .gmail_history_list(
+            &mut client.session,
+            &GmailHistoryListParams {
+                start_history_id: &start_history_id,
+                history_types: &[GmailHistoryType::MessageAdded],
+                ..Default::default()
+            },
+        )
         .expect("history list");
     let added: Vec<String> = history
         .history
@@ -471,7 +559,13 @@ fn insert_and_import(
     leftovers.messages.push(imported.clone());
 
     let message = client
-        .message_get(&inserted, GmailMessageFormat::Minimal, &[])
+        .app
+        .gmail_message_get(
+            &mut client.session,
+            &inserted,
+            GmailMessageFormat::Minimal,
+            &[],
+        )
         .expect("message get");
     assert_eq!(
         message.internal_date.as_deref(),
@@ -481,12 +575,14 @@ fn insert_and_import(
 
     let ids = [inserted.clone(), imported.clone()];
     client
-        .message_batch_modify(&ids, &[label_id.to_owned()], &[])
+        .app
+        .gmail_message_batch_modify(&mut client.session, &ids, &[label_id.to_owned()], &[])
         .expect("messages batch modify");
 
     for id in &ids {
         let message = client
-            .message_get(id, GmailMessageFormat::Minimal, &[])
+            .app
+            .gmail_message_get(&mut client.session, id, GmailMessageFormat::Minimal, &[])
             .expect("message get");
         assert!(
             message.label_ids.iter().any(|l| l == label_id),
@@ -494,11 +590,15 @@ fn insert_and_import(
         );
     }
 
-    client.message_delete(&inserted).expect("message delete");
+    client
+        .app
+        .gmail_message_delete(&mut client.session, &inserted)
+        .expect("message delete");
     leftovers.forget_message(&inserted);
 
     client
-        .message_batch_delete(slice::from_ref(&imported))
+        .app
+        .gmail_message_batch_delete(&mut client.session, slice::from_ref(&imported))
         .expect("messages batch delete");
     leftovers.forget_message(&imported);
 }
@@ -511,7 +611,7 @@ fn insert_and_import(
 /// instead after the first one, and only sleeps briefly between the next
 /// ones, while the history catches up.
 fn history_poll(
-    client: &mut GmailClientStd,
+    client: &mut Live,
     email: &str,
     tag: &str,
     label_id: &str,
@@ -519,7 +619,10 @@ fn history_poll(
 ) {
     let subject = format!("{tag} polled");
 
-    let started = client.history_poll(label_id, None).expect("history poll");
+    let started = client
+        .app
+        .gmail_history_poll(&mut client.session, label_id, None)
+        .expect("history poll");
     let mut history_id = started.history_id().to_owned();
 
     let message = GmailMessage {
@@ -528,7 +631,8 @@ fn history_poll(
         ..Default::default()
     };
     client
-        .message_insert(&message, None, false)
+        .app
+        .gmail_message_insert(&mut client.session, &message, None, false)
         .expect("message insert");
 
     let mut added: Option<String> = None;
@@ -541,7 +645,8 @@ fn history_poll(
         thread::sleep(Duration::from_secs(2));
 
         let event = client
-            .history_poll(label_id, Some(&history_id))
+            .app
+            .gmail_history_poll(&mut client.session, label_id, Some(&history_id))
             .expect("history poll");
         history_id = event.history_id().to_owned();
 
@@ -569,7 +674,10 @@ fn history_poll(
                 if let Some(message) = message {
                     let id = message.id.clone();
                     leftovers.messages.push(id.clone());
-                    client.message_delete(&id).expect("message delete");
+                    client
+                        .app
+                        .gmail_message_delete(&mut client.session, &id)
+                        .expect("message delete");
                     leftovers.forget_message(&id);
                     added = Some(id);
                 }
@@ -584,15 +692,19 @@ fn history_poll(
 ///
 /// A message a draft send just produced answers a delete with a 500 for a
 /// few seconds, which Gmail documents as retryable.
-fn drafts(client: &mut GmailClientStd, email: &str, tag: &str, leftovers: &mut Leftovers) {
+fn drafts(client: &mut Live, email: &str, tag: &str, leftovers: &mut Leftovers) {
     let subject = format!("{tag} draft");
     let new_draft = draft(email, &subject);
-    let created = client.draft_create(&new_draft).expect("draft create");
+    let created = client
+        .app
+        .gmail_draft_create(&mut client.session, &new_draft)
+        .expect("draft create");
     let id = created.id.clone();
     leftovers.drafts.push(id.clone());
 
     let fetched = client
-        .draft_get(&id, GmailMessageFormat::Raw)
+        .app
+        .gmail_draft_get(&mut client.session, &id, GmailMessageFormat::Raw)
         .expect("draft get");
     let raw = fetched
         .message
@@ -603,10 +715,14 @@ fn drafts(client: &mut GmailClientStd, email: &str, tag: &str, leftovers: &mut L
     assert!(raw.contains(&subject), "the draft keeps its subject");
 
     let listed = client
-        .draft_list(&GmailDraftListParams {
-            max_results: Some(100),
-            ..Default::default()
-        })
+        .app
+        .gmail_draft_list(
+            &mut client.session,
+            &GmailDraftListParams {
+                max_results: Some(100),
+                ..Default::default()
+            },
+        )
         .expect("drafts list");
     assert!(
         listed.drafts.iter().any(|d| d.id == id),
@@ -615,27 +731,47 @@ fn drafts(client: &mut GmailClientStd, email: &str, tag: &str, leftovers: &mut L
 
     let updated_subject = format!("{subject} updated");
     let updated = client
-        .draft_update(&GmailDraft {
-            id: id.clone(),
-            ..draft(email, &updated_subject)
-        })
+        .app
+        .gmail_draft_update(
+            &mut client.session,
+            &GmailDraft {
+                id: id.clone(),
+                ..draft(email, &updated_subject)
+            },
+        )
         .expect("draft update");
     assert_eq!(updated.id, id, "an update keeps the draft id");
 
-    client.draft_delete(&id).expect("draft delete");
+    client
+        .app
+        .gmail_draft_delete(&mut client.session, &id)
+        .expect("draft delete");
     leftovers.forget_draft(&id);
 
     let created = client
-        .draft_create(&draft(email, &format!("{tag} draft sent")))
+        .app
+        .gmail_draft_create(
+            &mut client.session,
+            &draft(email, &format!("{tag} draft sent")),
+        )
         .expect("draft create");
     leftovers.drafts.push(created.id.clone());
 
-    let sent = client.draft_send(&created).expect("draft send");
+    let sent = client
+        .app
+        .gmail_draft_send(&mut client.session, &created)
+        .expect("draft send");
     leftovers.forget_draft(&created.id);
     leftovers.messages.push(sent.id.clone());
 
     let message = client
-        .message_get(&sent.id, GmailMessageFormat::Minimal, &[])
+        .app
+        .gmail_message_get(
+            &mut client.session,
+            &sent.id,
+            GmailMessageFormat::Minimal,
+            &[],
+        )
         .expect("message get");
     assert!(
         message.label_ids.iter().any(|l| l == "SENT"),
@@ -643,7 +779,10 @@ fn drafts(client: &mut GmailClientStd, email: &str, tag: &str, leftovers: &mut L
     );
 
     for attempt in 1.. {
-        match client.message_delete(&sent.id) {
+        match client
+            .app
+            .gmail_message_delete(&mut client.session, &sent.id)
+        {
             Ok(_) => break,
             Err(_) if attempt < 10 => thread::sleep(Duration::from_secs(2)),
             Err(err) => panic!("message delete: {err:?}"),
@@ -671,18 +810,24 @@ impl Leftovers {
     }
 }
 
-/// Builds the client out of the environment token; its connections open
-/// as the requests need them.
-fn connect() -> GmailClientStd {
+/// Builds the catalogue and the session out of the environment token;
+/// the connections open as the requests need them.
+fn connect() -> Live {
     env_logger::try_init().ok();
 
-    let options = GmailClientOptions {
-        user_id: env::var("GMAIL_USER_ID").unwrap_or_else(|_| String::from("me")),
-        ..Default::default()
+    let view = NetView {
+        connect_timeout: Some(TIMEOUT),
+        read_timeout: Some(TIMEOUT),
+        write_timeout: Some(TIMEOUT),
+        ..NetView::default()
     };
+    let mut app = App::new(Box::leak(Box::new(view)));
 
-    let http_auth = SecretString::from(format!("Bearer {}", token()));
-    GmailClientStd::new(http_auth, options)
+    let token = token(&mut app);
+    let mut session = GmailSession::new(SecretString::from(format!("Bearer {token}")));
+    session.user_id = env::var("GMAIL_USER_ID").unwrap_or_else(|_| String::from("me"));
+
+    Live { app, session }
 }
 
 /// A plain text message from and to the mailbox itself.
@@ -738,9 +883,15 @@ fn draft(email: &str, subject: &str) -> GmailDraft {
 }
 
 /// The `Subject` header of the given message, if it still exists.
-fn subject(client: &mut GmailClientStd, id: &str) -> Option<String> {
+fn subject(client: &mut Live, id: &str) -> Option<String> {
     let message = client
-        .message_get(id, GmailMessageFormat::Metadata, &["Subject"])
+        .app
+        .gmail_message_get(
+            &mut client.session,
+            id,
+            GmailMessageFormat::Metadata,
+            &["Subject"],
+        )
         .ok()?;
 
     message
@@ -782,10 +933,10 @@ fn unix_millis() -> u128 {
 /// the moment anything goes wrong, and each failed run leaves labels and
 /// messages behind for good. `body` records what it creates in `state`,
 /// which `cleanup` then removes.
-fn with_cleanup<S, B, C>(client: &mut GmailClientStd, state: &mut S, body: B, cleanup: C)
+fn with_cleanup<S, B, C>(client: &mut Live, state: &mut S, body: B, cleanup: C)
 where
-    B: FnOnce(&mut GmailClientStd, &mut S),
-    C: FnOnce(&mut GmailClientStd, &mut S),
+    B: FnOnce(&mut Live, &mut S),
+    C: FnOnce(&mut Live, &mut S),
 {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| body(client, state)));
 
@@ -811,7 +962,7 @@ fn report_leftover(what: &str, id: &str, err: &dyn Debug) {
 /// inline in `GMAIL_SERVICE_ACCOUNT_KEY` or at the path
 /// `GMAIL_SERVICE_ACCOUNT_KEY_FILE`, is traded for a fresh token acting
 /// as `GMAIL_SERVICE_ACCOUNT_SUBJECT`.
-fn token() -> String {
+fn token(app: &mut App) -> String {
     if let Ok(token) = env::var("GMAIL_ACCESS_TOKEN") {
         return token;
     }
@@ -820,14 +971,14 @@ fn token() -> String {
         .ok()
         .filter(|key| !key.is_empty())
     {
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     if let Ok(path) = env::var("GMAIL_SERVICE_ACCOUNT_KEY_FILE") {
         let key = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("cannot read the service account key at {path}: {err}"));
 
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     panic!(
@@ -857,7 +1008,7 @@ fn default_token_uri() -> String {
 /// The scopes ride in the claims, which is Google's deviation from the
 /// RFC, and io-oauth models it: the token endpoint reads them from there
 /// rather than from the request body.
-fn mint_token(key: &str) -> String {
+fn mint_token(app: &mut App, key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
     let subject =
@@ -868,8 +1019,7 @@ fn mint_token(key: &str) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::new(NetHost::default(), token_uri, key.client_email.as_str());
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -878,7 +1028,7 @@ fn mint_token(key: &str) -> String {
         ..Default::default()
     };
 
-    let assertion = client
+    let assertion = session
         .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
@@ -887,8 +1037,8 @@ fn mint_token(key: &str) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .jwt_bearer_grant_request(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {

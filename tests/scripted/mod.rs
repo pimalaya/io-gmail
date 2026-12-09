@@ -3,20 +3,23 @@
 //! Hosts running a coroutine against canned answers, and canned HTTP
 //! response builders, so no test needs a network.
 //!
-//! [`run`] runs a coroutine inside io-http's real layer over canned
+//! [`run`] runs a coroutine inside io-http's real layer, on a test
+//! catalogue over the canned net module of [`net`], against canned
 //! response bytes, giving the bytes it wrote; [`script`] answers each
 //! request with the next canned reply of its kind, keeping the requests
 //! asked, in the shape every HTTP crate of the family shares.
 
 #![allow(dead_code)]
 
+pub mod net;
+
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
+    buffer::{ReadBufferNone, ReadBuffers},
     io::Io,
-    net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
+    run::Run as _,
 };
 use io_http::{
     coroutine::{Http, HttpOutput, HttpSendError, HttpYield},
@@ -27,8 +30,19 @@ use io_http::{
 /// The vocabulary token the tests run the coroutines with.
 pub const IO: Io<Http> = Io::new();
 
-/// The handle every connection of [`layered`] gets.
-const HANDLE: Handle = Handle(0);
+/// A blocking catalogue over the canned net module.
+pub mod blocking {
+    io_free::app! {
+        net: crate::scripted::net;
+    }
+}
+
+/// An asynchronous catalogue over the canned net module.
+pub mod futures {
+    io_free::app_async! {
+        net: crate::scripted::net;
+    }
+}
 
 /// Runs the coroutine to completion inside io-http's layer against one
 /// canned response, returning its output and everything it wrote.
@@ -36,60 +50,27 @@ pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
     layered(coroutine, &[response])
 }
 
-/// Runs `coroutine` inside io-http's layer, over a network host handing
-/// the canned `reads` in order, then the end of the stream; gives the
-/// output and the bytes written.
+/// Runs `coroutine` inside io-http's layer on a blocking catalogue whose
+/// net module hands the canned `reads` in order, then the end of the
+/// stream; gives the output and the bytes written.
 ///
-/// Every connection gets the same handle, and the layer probes no idle
-/// connection, so the reads go to whichever exchange asks next.
+/// The layer probes no idle connection, so the reads go to whichever
+/// exchange asks next.
 pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
-    let inner = pin!(coroutine);
+    let mut app = blocking::App::new(&());
+    app.buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
+    let responses = reads.iter().map(|read| read.to_vec());
+    app.modules.net.responses.extend(responses);
+
     let mut layer = HttpLayer::default();
     layer.probe = false;
-    let outer = pin!(http_layer(Io::<Net>::new(), inner, &mut layer));
-    let mut buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
-    let mut pump = Pump::<Net, _, _>::new(outer, &mut buffers);
-    let mut reads = reads.iter();
-    let mut written = Vec::new();
 
-    let output = loop {
-        let (request, mut answer) = match pump.resume() {
-            PumpState::Yielded { request, answer } => (request, answer),
-            PumpState::Complete(output) => break output,
-        };
+    let output = app.run(|io| async move {
+        let inner = pin!(coroutine);
+        http_layer(io, inner, &mut layer).await
+    });
 
-        match request {
-            NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(HANDLE))),
-            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
-            NetYield::Write((_, bytes)) => {
-                written.extend_from_slice(&bytes);
-                answer.reply(NetOutput::Write(Ok(())));
-            }
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
-                answer.reply(NetOutput::Close(Ok(())));
-            }
-            NetYield::Read((handle, _)) => {
-                let mut rest = reads.next().copied().unwrap_or_default();
-
-                loop {
-                    let spare = answer.spare(handle).expect("read buffer full");
-                    let n = spare.len().min(rest.len());
-                    spare[..n].copy_from_slice(&rest[..n]);
-                    rest = &rest[n..];
-
-                    if rest.is_empty() {
-                        answer.filled(handle, n);
-                        break;
-                    }
-
-                    answer.buffers().filled(handle, n);
-                }
-            }
-        }
-    };
-
-    (output, written)
+    (output, app.modules.net.written)
 }
 
 /// What a scripted run gave.
