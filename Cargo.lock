@@ -491,10 +491,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#15e338afe70df6271f0eeb95139e24cfd3bb385b"
 
 [[package]]
 name = "io-free-hosts"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free-hosts?branch=master#244120c8b8e2e97c5fcf6dda0f41528c75470221"
 dependencies = [
  "io-free",
  "io-http",
@@ -528,6 +530,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#cde3dba593707b2697231996800f97cafacfd6c6"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -542,6 +545,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#15797039e3325e172afdd934df3445ade961837f"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -560,6 +564,7 @@ dependencies = [
 [[package]]
 name = "io-socks"
 version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-socks?branch=master#aa4f059e6984f23ddf2f53dca9a10981cc4a92dc"
 dependencies = [
  "io-free",
  "log",
