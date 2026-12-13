@@ -5,7 +5,7 @@ Gmail REST API client library for Rust
 This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
 - Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole Gmail API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
-- High-level **commands**: `GmailRun` and `GmailRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GmailSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
+- High-level **commands**: `GmailRun` and `GmailRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GmailSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
 
 ## Table of contents
 
@@ -61,8 +61,8 @@ use io_gmail::v1::client::{GmailRun, GmailSession};
 use secrecy::SecretString;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
+    net: io_net_std;
+    env: io_env_std;
 }
 
 let mut app = App::new(&config);

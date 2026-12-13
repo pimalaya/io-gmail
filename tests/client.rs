@@ -13,10 +13,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    net::{NetError, connect::NetProfile},
-    run::Run,
-};
+use io_free::run::Run;
 use io_gmail::v1::{
     batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch},
     client::{GmailRun, GmailRunAsync, GmailSession},
@@ -25,6 +22,7 @@ use io_gmail::v1::{
     send::{GmailSendError, gmail_api_url, gmail_request, gmail_send},
 };
 use io_http::{coroutine::HttpSendError, rfc9112::send::Http11SendError};
+use io_net::{NetError, connect::NetProfile};
 use secrecy::SecretString;
 
 use crate::scripted::{
