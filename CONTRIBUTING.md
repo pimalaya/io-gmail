@@ -17,7 +17,7 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 ## End-to-end test
 
-Besides the offline suite (every coroutine runs against scripted in-memory HTTP responses, no network nor OAuth token required), one ignored end-to-end test drives the full client against the live Gmail API. It needs an OAuth 2.0 access token with read, write and send scopes in the environment:
+Besides the offline suite (unit tests in src/, and the coroutines driven by hand in tests/ against canned responses, no network nor OAuth token required), one ignored end-to-end test drives the full client against the live Gmail API. It needs an OAuth 2.0 access token with read, write and send scopes in the environment:
 
 ```sh
 GMAIL_ACCESS_TOKEN="<token>" cargo test --test gmail -- --include-ignored

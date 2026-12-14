@@ -117,3 +117,40 @@ pub enum GmailSecurityMode {
     #[serde(other, skip_serializing)]
     Unknown,
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::String};
+
+    use serde_json::from_str;
+
+    use crate::v1::rest::settings::send_as::{GmailSecurityMode, GmailSendAs, GmailSmtpMsa};
+
+    #[test]
+    fn reads_a_security_mode_it_does_not_know() {
+        let send_as = r#"{"sendAsEmail":"a@example.com","smtpMsa":{"host":"smtp.example.com","port":587,"securityMode":"quic"}}"#;
+        let send_as: GmailSendAs = from_str(send_as).unwrap();
+        assert_eq!(
+            send_as.smtp_msa.unwrap().security_mode,
+            Some(GmailSecurityMode::Unknown)
+        );
+    }
+
+    /// The `Debug` of an SMTP relay never shows its password, and says
+    /// whether it holds one.
+    #[test]
+    fn smtp_msa_keeps_its_password_out_of_its_debug_output() {
+        let msa = GmailSmtpMsa {
+            host: String::from("smtp.example.com"),
+            port: 587,
+            username: Some(String::from("alice")),
+            password: Some(String::from("hunter2")),
+            security_mode: None,
+        };
+        let debug = format!("{msa:?}");
+
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(debug.contains("smtp.example.com"), "{debug}");
+    }
+}

@@ -1,7 +1,7 @@
 //! # History poll
 //!
-//! Each round runs against a scripted host answering one canned response
-//! per request, covering what it reports, where it starts from and how it
+//! Each round is driven by hand, each request answered with one canned
+//! response in turn, covering what it reports, where it starts from and how it
 //! fails.
 
 mod scripted;
@@ -243,12 +243,4 @@ fn takes_a_new_token_between_ticks() {
         request.contains("authorization: bearer next-token\r\n"),
         "got: {request}"
     );
-}
-
-/// The scripted host fails a round that leaves a canned response unasked,
-/// so that a test never passes on a round asking less than it meant.
-#[test]
-#[should_panic(expected = "never asked")]
-fn a_response_never_asked_fails_the_script() {
-    round(Some("100"), vec![added(&[], "200"), added(&[], "300")]);
 }

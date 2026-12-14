@@ -778,3 +778,618 @@ fn header<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
         .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim())
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{error::Error, time::Duration};
+
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec::Vec,
+    };
+
+    use secrecy::SecretString;
+    use serde_json::{Value, from_str, json};
+    use url::Url;
+
+    use crate::v1::{
+        batch::{
+            BOUNDARY, GMAIL_BATCH_URL, GmailBatchRequest, GmailBatchResponse,
+            GmailBatchResponseError, gmail_batch_request, multipart_boundary, parse_responses,
+        },
+        rest::messages::{GmailMessage, GmailMessageFormat},
+        send::GMAIL_API_BASE,
+    };
+
+    /// The boundary of the answers, chosen by the server.
+    const ANSWER: &str = "batch_7Tq1kZ0yAAQ_ABrG3kyLhb0AAAA";
+
+    const HEADERS: [&str; 3] = ["From", "Subject", "Date"];
+
+    fn metadata_get(id: &str) -> GmailBatchRequest {
+        GmailBatchRequest::message_get(id, "me", id, GmailMessageFormat::Metadata, &HEADERS)
+            .unwrap()
+    }
+
+    fn message_json(id: &str, labels: &str) -> String {
+        format!(
+            r#"{{
+  "id": "{id}",
+  "threadId": "{id}",
+  "labelIds": [{labels}],
+  "snippet": "Hello",
+  "payload": {{
+    "partId": "",
+    "mimeType": "multipart/alternative",
+    "filename": "",
+    "headers": [
+      {{ "name": "From", "value": "Alice <alice@example.com>" }},
+      {{ "name": "Subject", "value": "Hello {id}" }},
+      {{ "name": "Date", "value": "Tue, 6 Oct 2026 09:00:00 +0200" }}
+    ]
+  }},
+  "sizeEstimate": 4321,
+  "historyId": "987654",
+  "internalDate": "1791270000000"
+}}"#
+        )
+    }
+
+    fn error_json(code: u16, message: &str, reason: &str, status: &str) -> String {
+        format!(
+            r#"{{
+  "error": {{
+    "code": {code},
+    "message": "{message}",
+    "errors": [
+      {{
+        "message": "{message}",
+        "domain": "global",
+        "reason": "{reason}"
+      }}
+    ],
+    "status": "{status}"
+  }}
+}}"#
+        )
+    }
+
+    /// One part of a Gmail batch answer, the way Google writes it: the
+    /// part headers, then the inner HTTP response with a JSON body.
+    fn part(id: &str, status_line: &str, json: &str) -> String {
+        format!(
+            "--{ANSWER}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <response-{id}>\r\n\
+             \r\n\
+             {status_line}\r\n\
+             Content-Type: application/json; charset=UTF-8\r\n\
+             Vary: Origin\r\n\
+             Vary: X-Origin\r\n\
+             Vary: Referer\r\n\
+             \r\n\
+             {json}\r\n"
+        )
+    }
+
+    fn close() -> String {
+        format!("--{ANSWER}--\r\n")
+    }
+
+    fn read(requests: &[GmailBatchRequest], body: &str) -> Vec<GmailBatchResponse<GmailMessage>> {
+        parse_responses(requests, body.as_bytes(), ANSWER)
+    }
+
+    /// The wire bytes of the outer request of `requests`.
+    fn written(requests: &[GmailBatchRequest]) -> String {
+        let auth = SecretString::from("Bearer fake-token");
+        let url = Url::parse(GMAIL_BATCH_URL).unwrap();
+        let request = gmail_batch_request(&auth, url, requests).unwrap();
+        String::from_utf8(request.to_http_11_vec().unwrap()).unwrap()
+    }
+
+    /// The body of a written batch, after checking its boundary.
+    fn body(written: &str) -> &str {
+        let (head, body) = written.split_once("\r\n\r\n").unwrap();
+        let content_type = format!("content-type: multipart/mixed; boundary={BOUNDARY}\r\n");
+        assert!(
+            head.to_ascii_lowercase().contains(&content_type),
+            "got: {head}"
+        );
+        body
+    }
+
+    fn message_writes() -> [GmailBatchRequest; 5] {
+        let starred = ["STARRED".to_string()];
+
+        [
+            GmailBatchRequest::message_modify("m1", "me", "m1", &starred, &[]).unwrap(),
+            GmailBatchRequest::message_delete("m2", "me", "m2").unwrap(),
+            GmailBatchRequest::message_delete("m3", "me", "m3").unwrap(),
+            GmailBatchRequest::message_trash("m4", "me", "m4").unwrap(),
+            GmailBatchRequest::message_untrash("m5", "me", "m5").unwrap(),
+        ]
+    }
+
+    #[test]
+    fn writes_one_http_part_per_call() {
+        let written = written(&[metadata_get("18c2f0a1"), metadata_get("18c2f0a2")]);
+
+        assert!(
+            written.starts_with("POST /batch/gmail/v1 HTTP/1.1\r\n"),
+            "got: {written}"
+        );
+
+        let lower = written.to_ascii_lowercase();
+        assert!(
+            lower.contains("host: www.googleapis.com\r\n"),
+            "got: {written}"
+        );
+        assert!(
+            lower.contains("authorization: bearer fake-token\r\n"),
+            "got: {written}"
+        );
+
+        let expected = format!(
+            "--{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <18c2f0a1>\r\n\
+             \r\n\
+             GET /gmail/v1/users/me/messages/18c2f0a1?format=METADATA&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date HTTP/1.1\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <18c2f0a2>\r\n\
+             \r\n\
+             GET /gmail/v1/users/me/messages/18c2f0a2?format=METADATA&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date HTTP/1.1\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}--\r\n"
+        );
+        assert_eq!(body(&written), expected);
+    }
+
+    #[test]
+    fn reads_every_answer() {
+        let requests = [metadata_get("a1"), metadata_get("a2"), metadata_get("a3")];
+        let body = [
+            part(
+                "a1",
+                "HTTP/1.1 200 OK",
+                &message_json("a1", r#""INBOX","UNREAD""#),
+            ),
+            part("a2", "HTTP/1.1 200 OK", &message_json("a2", r#""SENT""#)),
+            part("a3", "HTTP/1.1 200 OK", &message_json("a3", r#""INBOX""#)),
+            close(),
+        ]
+        .concat();
+        let responses = read(&requests, &body);
+
+        assert_eq!(responses.len(), 3);
+
+        for (response, id) in responses.iter().zip(["a1", "a2", "a3"]) {
+            assert_eq!(response.id, id);
+            assert_eq!(response.status, Some(200));
+
+            let message = response.result.as_ref().unwrap();
+            assert_eq!(message.id, id);
+            assert_eq!(message.size_estimate, Some(4321));
+
+            let payload = message.payload.as_ref().unwrap();
+            assert_eq!(
+                payload.header("subject"),
+                Some(format!("Hello {id}").as_str())
+            );
+        }
+
+        let message = responses[0].result.as_ref().unwrap();
+        assert_eq!(message.label_ids, ["INBOX", "UNREAD"]);
+    }
+
+    #[test]
+    fn matches_answers_out_of_order() {
+        let requests = [metadata_get("b1"), metadata_get("b2"), metadata_get("b3")];
+        let body = [
+            part("b3", "HTTP/1.1 200 OK", &message_json("b3", "")),
+            part("b1", "HTTP/1.1 200 OK", &message_json("b1", "")),
+            part("b2", "HTTP/1.1 200 OK", &message_json("b2", "")),
+            close(),
+        ]
+        .concat();
+        let responses = read(&requests, &body);
+
+        let ids: Vec<_> = responses.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["b1", "b2", "b3"]);
+
+        for response in &responses {
+            assert_eq!(response.result.as_ref().unwrap().id, response.id);
+        }
+    }
+
+    #[test]
+    fn keeps_each_call_error() {
+        let requests = [
+            metadata_get("c1"),
+            metadata_get("c2"),
+            metadata_get("c3"),
+            metadata_get("c4"),
+            metadata_get("c5"),
+            metadata_get("c6"),
+        ];
+        let body = [
+            part("c1", "HTTP/1.1 200 OK", &message_json("c1", "")),
+            part(
+                "c2",
+                "HTTP/1.1 404 Not Found",
+                &error_json(
+                    404,
+                    "Requested entity was not found.",
+                    "notFound",
+                    "NOT_FOUND",
+                ),
+            ),
+            part(
+                "c3",
+                "HTTP/1.1 429 Too Many Requests",
+                &error_json(
+                    429,
+                    "Too many concurrent requests for user",
+                    "rateLimitExceeded",
+                    "RESOURCE_EXHAUSTED",
+                ),
+            ),
+            part(
+                "c4",
+                "HTTP/1.1 403 Forbidden",
+                &error_json(
+                    403,
+                    "Rate Limit Exceeded",
+                    "rateLimitExceeded",
+                    "PERMISSION_DENIED",
+                ),
+            ),
+            part(
+                "c5",
+                "HTTP/1.1 403 Forbidden",
+                &error_json(
+                    403,
+                    "Daily Limit Exceeded",
+                    "dailyLimitExceeded",
+                    "PERMISSION_DENIED",
+                ),
+            ),
+            close(),
+        ]
+        .concat();
+        let responses = read(&requests, &body);
+
+        assert_eq!(responses.len(), 6);
+        assert!(responses[0].result.is_ok());
+
+        let err =
+            |i: usize| -> &GmailBatchResponseError { responses[i].result.as_ref().unwrap_err() };
+
+        assert_eq!(responses[1].status, Some(404));
+        assert!(err(1).is_not_found());
+        assert!(!err(1).is_retryable());
+        assert_eq!(err(1).api().unwrap().reasons, ["notFound"]);
+        assert_eq!(
+            err(1).api().unwrap().message,
+            "Requested entity was not found."
+        );
+
+        assert_eq!(responses[2].status, Some(429));
+        assert!(err(2).is_rate_limited());
+        assert!(err(2).is_retryable());
+        assert_eq!(
+            err(2).api().unwrap().google_status.as_deref(),
+            Some("RESOURCE_EXHAUSTED")
+        );
+
+        assert_eq!(responses[3].status, Some(403));
+        assert!(err(3).is_rate_limited());
+        assert!(err(3).is_retryable());
+        assert!(err(3).api().unwrap().has_reason("rateLimitExceeded"));
+
+        assert_eq!(responses[4].status, Some(403));
+        assert!(!err(4).is_rate_limited());
+        assert!(!err(4).is_retryable());
+
+        assert_eq!(responses[5].status, None);
+        assert!(matches!(err(5), GmailBatchResponseError::Missing));
+        assert!(err(5).is_retryable());
+    }
+
+    /// Each part of a batch knows the method of its own call: a GET part
+    /// answered 503 is worth sending again, a delete or a modify part
+    /// answered 503 is not, since it may have landed.
+    #[test]
+    fn a_5xx_part_is_worth_sending_again_only_to_a_safe_method() {
+        let starred = ["STARRED".to_string()];
+        let requests = [
+            metadata_get("c1"),
+            GmailBatchRequest::message_delete("c2", "me", "m2").unwrap(),
+            GmailBatchRequest::message_modify("c3", "me", "m3", &starred, &[]).unwrap(),
+        ];
+        let unavailable = error_json(503, "Backend Error", "backendError", "UNAVAILABLE");
+        let status = "HTTP/1.1 503 Service Unavailable";
+        let body = [
+            part("c1", status, &unavailable),
+            part("c2", status, &unavailable),
+            part("c3", status, &unavailable),
+            close(),
+        ]
+        .concat();
+        let responses = read(&requests, &body);
+
+        let err =
+            |i: usize| -> &GmailBatchResponseError { responses[i].result.as_ref().unwrap_err() };
+
+        assert_eq!(err(0).api().unwrap().method, "GET");
+        assert!(err(0).is_retryable());
+        assert_eq!(err(1).api().unwrap().method, "DELETE");
+        assert!(!err(1).is_retryable());
+        assert_eq!(err(2).api().unwrap().method, "POST");
+        assert!(!err(2).is_retryable());
+    }
+
+    #[test]
+    fn reads_bare_lf_answers() {
+        let requests = [metadata_get("d1"), metadata_get("d2")];
+        let body = [
+            part("d2", "HTTP/1.1 200 OK", &message_json("d2", "")),
+            part(
+                "d1",
+                "HTTP/1.1 404 Not Found",
+                &error_json(
+                    404,
+                    "Requested entity was not found.",
+                    "notFound",
+                    "NOT_FOUND",
+                ),
+            ),
+            close(),
+        ]
+        .concat()
+        .replace("\r\n", "\n");
+        let responses = read(&requests, &body);
+
+        assert!(responses[0].result.as_ref().unwrap_err().is_not_found());
+        assert_eq!(responses[1].result.as_ref().unwrap().id, "d2");
+    }
+
+    #[test]
+    fn reads_quoted_boundary_and_preamble() {
+        let requests = [metadata_get("e1")];
+        let body = [
+            "This is a preamble.\r\n".to_string(),
+            part("e1", "HTTP/1.1 200 OK", &message_json("e1", "")),
+            close(),
+            "an epilogue\r\n".to_string(),
+        ]
+        .concat();
+
+        let content_type = format!("multipart/mixed; boundary=\"{ANSWER}\"");
+        let boundary = multipart_boundary(&content_type).unwrap();
+        let responses: Vec<GmailBatchResponse<GmailMessage>> =
+            parse_responses(&requests, body.as_bytes(), boundary);
+
+        assert_eq!(boundary, ANSWER);
+        assert_eq!(responses[0].result.as_ref().unwrap().id, "e1");
+    }
+
+    #[test]
+    fn reads_any_get_call() {
+        let url = Url::parse(GMAIL_API_BASE)
+            .unwrap()
+            .join("users/me/labels/INBOX")
+            .unwrap();
+        let requests = [GmailBatchRequest::get("label", &url)];
+        let body = [
+            part(
+                "label",
+                "HTTP/1.1 200 OK",
+                r#"{"id":"INBOX","name":"INBOX","type":"system","messagesTotal":12}"#,
+            ),
+            close(),
+        ]
+        .concat();
+
+        let written = written(&requests);
+        let responses: Vec<GmailBatchResponse<Value>> =
+            parse_responses(&requests, body.as_bytes(), ANSWER);
+
+        assert!(
+            written.contains("GET /gmail/v1/users/me/labels/INBOX HTTP/1.1\r\n"),
+            "got: {written}"
+        );
+        assert_eq!(responses[0].result.as_ref().unwrap()["messagesTotal"], 12);
+    }
+
+    #[test]
+    fn drops_the_fragment_of_a_get_call() {
+        let url = Url::parse(GMAIL_API_BASE)
+            .unwrap()
+            .join("users/me/labels?fields=labels#frag")
+            .unwrap();
+        let request = GmailBatchRequest::get("label", &url);
+
+        assert_eq!(request.path, "/gmail/v1/users/me/labels?fields=labels");
+    }
+
+    #[test]
+    fn stops_reading_parts_past_twice_the_calls() {
+        let requests = [metadata_get("j1")];
+        let stray = |id| part(id, "HTTP/1.1 200 OK", "{}");
+        let answer = part("j1", "HTTP/1.1 200 OK", &message_json("j1", ""));
+
+        let body = [stray("x1"), answer.clone(), close()].concat();
+        let responses = read(&requests, &body);
+
+        assert_eq!(responses[0].result.as_ref().unwrap().id, "j1");
+
+        let body = [stray("x1"), stray("x2"), answer, close()].concat();
+        let responses = read(&requests, &body);
+
+        assert_eq!(responses[0].status, None);
+        assert!(matches!(
+            responses[0].result,
+            Err(GmailBatchResponseError::Missing)
+        ));
+    }
+
+    #[test]
+    fn keeps_each_call_retry_delay() {
+        let requests = [metadata_get("n1"), metadata_get("n2")];
+        let throttled = error_json(429, "Too many requests", "rateLimitExceeded", "UNAVAILABLE");
+        let body = [
+            part(
+                "n1",
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30",
+                &throttled,
+            ),
+            part("n2", "HTTP/1.1 429 Too Many Requests", &throttled),
+            close(),
+        ]
+        .concat();
+        let responses = read(&requests, &body);
+        let retry_after = |i: usize| responses[i].result.as_ref().unwrap_err().retry_after();
+
+        assert_eq!(retry_after(0), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after(1), None);
+    }
+
+    #[test]
+    fn writes_message_writes() {
+        let json = r#"{"addLabelIds":["STARRED"],"removeLabelIds":[]}"#;
+        let len = json.len();
+        let expected = format!(
+            "--{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <m1>\r\n\
+             \r\n\
+             POST /gmail/v1/users/me/messages/m1/modify HTTP/1.1\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {len}\r\n\
+             \r\n\
+             {json}\r\n\
+             --{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <m2>\r\n\
+             \r\n\
+             DELETE /gmail/v1/users/me/messages/m2 HTTP/1.1\r\n\
+             Content-Length: 0\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <m3>\r\n\
+             \r\n\
+             DELETE /gmail/v1/users/me/messages/m3 HTTP/1.1\r\n\
+             Content-Length: 0\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <m4>\r\n\
+             \r\n\
+             POST /gmail/v1/users/me/messages/m4/trash HTTP/1.1\r\n\
+             Content-Length: 0\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}\r\n\
+             Content-Type: application/http\r\n\
+             Content-ID: <m5>\r\n\
+             \r\n\
+             POST /gmail/v1/users/me/messages/m5/untrash HTTP/1.1\r\n\
+             Content-Length: 0\r\n\
+             \r\n\
+             \r\n\
+             --{BOUNDARY}--\r\n"
+        );
+
+        assert_eq!(body(&written(&message_writes())), expected);
+    }
+
+    #[test]
+    fn reads_an_answer_per_write() {
+        let not_found = error_json(
+            404,
+            "Requested entity was not found.",
+            "notFound",
+            "NOT_FOUND",
+        );
+        let body = [
+            part(
+                "m1",
+                "HTTP/1.1 200 OK",
+                &message_json("m1", r#""INBOX","STARRED""#),
+            ),
+            part("m2", "HTTP/1.1 404 Not Found", &not_found),
+            format!(
+                "--{ANSWER}\r\n\
+                 Content-Type: application/http\r\n\
+                 Content-ID: <response-m3>\r\n\
+                 \r\n\
+                 HTTP/1.1 204 No Content\r\n\
+                 \r\n\
+                 \r\n"
+            ),
+            part("m4", "HTTP/1.1 200 OK", &message_json("m4", r#""TRASH""#)),
+            part("m5", "HTTP/1.1 200 OK", &message_json("m5", r#""INBOX""#)),
+            close(),
+        ]
+        .concat();
+        let responses: Vec<GmailBatchResponse<Value>> =
+            parse_responses(&message_writes(), body.as_bytes(), ANSWER);
+
+        let statuses: Vec<_> = responses.iter().map(|r| r.status).collect();
+        assert_eq!(
+            statuses,
+            [Some(200), Some(404), Some(204), Some(200), Some(200)]
+        );
+
+        let labels = &responses[0].result.as_ref().unwrap()["labelIds"];
+        assert_eq!(*labels, json!(["INBOX", "STARRED"]));
+
+        let err = responses[1].result.as_ref().unwrap_err();
+        assert!(matches!(err, GmailBatchResponseError::Api(_)));
+        assert_eq!(err.status(), Some(404));
+        assert!(err.is_not_found());
+
+        assert_eq!(*responses[2].result.as_ref().unwrap(), json!({}));
+    }
+
+    /// The `Debug` of a batch call shows the length of its body, never
+    /// the body, which may carry a whole message.
+    #[test]
+    fn a_batch_call_keeps_its_body_out_of_its_debug_output() {
+        let call = GmailBatchRequest {
+            id: "c1".into(),
+            method: "POST".into(),
+            path: "/gmail/v1/users/me/messages/send".into(),
+            body: Some(br#"{"raw":"PRIVATE-CONTENT"}"#.to_vec()),
+        };
+        let debug = format!("{call:?}");
+
+        assert!(!debug.contains("PRIVATE"), "{debug}");
+        assert!(debug.contains("25 bytes"), "{debug}");
+    }
+
+    /// The message of a call's error says its own level only, never the
+    /// message of its source.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = from_str::<u8>("x").unwrap_err();
+        let err = GmailBatchResponseError::ParseResponse(json);
+        let top = err.to_string();
+        let source = err.source().unwrap();
+
+        assert!(
+            !top.contains(&source.to_string()),
+            "{top:?} repeats {source}"
+        );
+    }
+}

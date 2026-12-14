@@ -36,8 +36,9 @@
 //! the run sends land in the borrowed mailbox, since they are sent to
 //! the mailbox itself, and are deleted with the rest.
 //!
-//! The settings and the Pub/Sub `watch` are deliberately left out: the
-//! former change the whole mailbox, the latter needs a Pub/Sub topic.
+//! The settings are only read, never written, and the Pub/Sub `watch` is
+//! left out: a settings write changes the whole mailbox, a watch needs a
+//! Pub/Sub topic.
 
 use core::fmt::Debug;
 
@@ -51,7 +52,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::{app, run::Run};
 use io_gmail::v1::{
+    batch::{GmailBatchRequest, gmail_batch},
     client::{GmailRun, GmailSession},
     history_poll::GmailHistoryPollEvent,
     rest::{
@@ -65,6 +68,7 @@ use io_gmail::v1::{
         },
         threads::list::GmailThreadListParams,
     },
+    send::{gmail_api_url, gmail_request, gmail_send},
 };
 use io_net_std::view::NetView;
 use io_oauth::{
@@ -76,9 +80,10 @@ use io_oauth::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     time: io_time_std;
@@ -115,6 +120,9 @@ const ATTACHMENT_BASE64: &str = "aW8tZ21haWwgYXR0YWNobWVudAo=";
 /// How long a socket operation waits for Google: a server gone silent
 /// fails the request rather than blocking the run.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A message id no mailbox holds.
+const MISSING: &str = "0000000000000000";
 
 /// A catalogue over the std net module, and the session its commands
 /// are lent.
@@ -154,6 +162,10 @@ fn gmail() {
             insert_and_import(client, &email, &tag, &label_id, leftovers);
             history_poll(client, &email, &tag, &label_id, leftovers);
             drafts(client, &email, &tag, leftovers);
+            settings(client, &email);
+            caller_coroutines(client);
+            error_answers(client, &tag);
+            label_delete(client, &label_id, leftovers);
         },
         |client, leftovers| {
             for id in &leftovers.drafts {
@@ -801,6 +813,129 @@ fn drafts(client: &mut Live, email: &str, tag: &str, leftovers: &mut Leftovers) 
         }
     }
     leftovers.forget_message(&sent.id);
+}
+
+/// Reads the settings of the mailbox, never writing them: the IMAP, POP,
+/// language, vacation and auto-forwarding settings, the filters, the
+/// send-as aliases (the mailbox address among them) and the forwarding
+/// addresses.
+fn settings(client: &mut Live, email: &str) {
+    let session = &mut client.session;
+
+    client.app.gmail_imap_get(session).expect("imap get");
+    client.app.gmail_pop_get(session).expect("pop get");
+    client
+        .app
+        .gmail_language_get(session)
+        .expect("language get");
+    client
+        .app
+        .gmail_vacation_get(session)
+        .expect("vacation get");
+    client
+        .app
+        .gmail_auto_forwarding_get(session)
+        .expect("auto forwarding get");
+    client.app.gmail_filter_list(session).expect("filter list");
+    client
+        .app
+        .gmail_forwarding_address_list(session)
+        .expect("forwarding address list");
+
+    let aliases = client
+        .app
+        .gmail_send_as_list(session)
+        .expect("send as list");
+    assert!(
+        aliases
+            .send_as
+            .iter()
+            .any(|alias| alias.send_as_email.eq_ignore_ascii_case(email)),
+        "send-as list should hold the mailbox address"
+    );
+}
+
+/// Runs coroutines of the caller's through the session, as the commands
+/// do: `gmail_send` on a request of its own, then `gmail_batch` reading a
+/// label and a message that does not exist, whose part alone fails with a
+/// 404.
+fn caller_coroutines(client: &mut Live) {
+    let Live { app, session } = client;
+    let url = gmail_api_url(&["users", "me", "labels", "INBOX"]).unwrap();
+
+    let inbox = app.run(|io| {
+        session.run(io, async move |http, auth, _| {
+            let request = gmail_request(auth, "GET", url)?;
+            gmail_send::<_, Value>(http, request).await
+        })
+    });
+    assert_eq!(inbox.expect("send on a request")["id"], "INBOX");
+
+    let label_url = gmail_api_url(&["users", "me", "labels", "INBOX"]).unwrap();
+    let requests = [
+        GmailBatchRequest::get("label", &label_url),
+        GmailBatchRequest::message_get("missing", "me", MISSING, GmailMessageFormat::Minimal, &[])
+            .unwrap(),
+    ];
+    let answers = app.run(|io| {
+        session.run(io, async |http, auth, _| {
+            gmail_batch::<_, Value>(http, auth, &requests).await
+        })
+    });
+    let [label, missing] = answers.expect("batch").try_into().unwrap();
+
+    assert_eq!(label.id, "label");
+    assert_eq!(label.result.expect("batch label")["id"], "INBOX");
+    assert_eq!(missing.id, "missing");
+    assert!(
+        missing.result.as_ref().unwrap_err().is_not_found(),
+        "{missing:?}"
+    );
+}
+
+/// Reads Gmail's own error answers: a message that does not exist (404)
+/// and a label whose name is taken (409).
+fn error_answers(client: &mut Live, tag: &str) {
+    let err = client
+        .app
+        .gmail_message_get(
+            &mut client.session,
+            MISSING,
+            GmailMessageFormat::Minimal,
+            &[],
+        )
+        .unwrap_err();
+    assert!(err.is_not_found(), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+
+    let taken = GmailLabel {
+        name: format!("{tag}-renamed"),
+        ..Default::default()
+    };
+    match client.app.gmail_label_create(&mut client.session, &taken) {
+        Err(err) => assert_eq!(err.status(), Some(409), "{err:?}"),
+        Ok(label) => {
+            let _ = client
+                .app
+                .gmail_label_delete(&mut client.session, &label.id);
+            panic!("a label name already taken was created again");
+        }
+    }
+}
+
+/// Deletes the test label, then reads it back as gone.
+fn label_delete(client: &mut Live, id: &str, leftovers: &mut Leftovers) {
+    client
+        .app
+        .gmail_label_delete(&mut client.session, id)
+        .expect("label delete");
+    leftovers.label = None;
+
+    let err = client
+        .app
+        .gmail_label_get(&mut client.session, id)
+        .unwrap_err();
+    assert!(err.is_not_found(), "{err:?}");
 }
 
 /// What the run created and has not deleted yet, for [`with_cleanup`]

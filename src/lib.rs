@@ -46,10 +46,11 @@
 //! command to command:
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_gmail::v1::client::{GmailRun, GmailSession};
 //! use secrecy::SecretString;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!

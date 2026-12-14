@@ -13,16 +13,16 @@ How an application runs the coroutines: the `GmailRun` and `GmailRunAsync` comma
 
 #### Scenario: A command addresses the mailbox owner
 - GIVEN a session whose user id is `alice@example.org`
-- WHEN `gmail_message_get(&mut session, "m1", Minimal, &[])` runs on a catalogue
+- WHEN `GmailSession::run` runs `gmail_message_get` of `m1` (`Minimal`) with the mailbox owner and credential it lends, driven by hand over io-net's vocabulary
 - THEN the request written is `GET /gmail/v1/users/alice@example.org/messages/m1?format=MINIMAL` with the session's bearer token
 
 #### Scenario: An argument refused
 - GIVEN the user id `..`
-- WHEN `gmail_label_list` runs on a catalogue
-- THEN it fails with `InvalidRequest` and the net module opens nothing
+- WHEN `GmailSession::run` runs `gmail_label_list`, driven by hand over io-net's vocabulary
+- THEN it completes at its first resume with `InvalidRequest`, having asked no network request
 
 #### Scenario: A connection lost under a history poll round
-- GIVEN a net module failing every read with `Eof`
+- GIVEN a host answering the round's first `HttpSend` with `HttpSendError::Net(Eof)`
 - WHEN `gmail_history_poll` runs
 - THEN it fails with `Send(..)` and `http_send_error` gives `Net(Eof)`
 
@@ -35,14 +35,14 @@ How an application runs the coroutines: the `GmailRun` and `GmailRunAsync` comma
 `GmailSession` SHALL hold, as pub fields, io-http's `HttpLayer` (`layer`), the `Authorization` header value as a `SecretString` (`http_auth`), the mailbox owner (`user_id`) and a `NetProfile` (`profile`); `GmailSession::new(http_auth)` SHALL target `me` with the default profile and open nothing. `GmailSession::run(io, f)` SHALL run the coroutine over `Http` that `f` builds from an `Io`, the credential and the mailbox owner, answering each of its requests with the layer over the network requests of `io`, the request's profile set to the session's first. The layer SHALL keep one connection per origin from command to command (the API and the batch endpoint each keep their own), reopening one the server closed or a dropped command left out of step, so that the session holds no lost flag of its own, and SHALL offer `http/1.1` through ALPN by default. Its `Debug` SHALL show no credential.
 
 #### Scenario: Two commands, one connection
-- GIVEN a session whose layer does not probe, and a server keeping the connection alive
-- WHEN `gmail_label_list` then `gmail_message_get` run on one catalogue
-- THEN the net module opens one connection
+- GIVEN a session, whose io-http layer keeps one connection per origin (io-http tests/layer.rs `reuse_probe_asks_a_zero_timeout`)
+- WHEN two commands run on it
+- THEN the second reuses the connection of the first
 
 #### Scenario: The session's profile
 - GIVEN a session whose profile is `NetProfile(3)`
-- WHEN a command runs
-- THEN its connection is asked with `NetProfile(3)`
+- WHEN `GmailSession::run` runs a coroutine, driven by hand over io-net's vocabulary
+- THEN its first request is a `NetConnect` carrying `NetProfile(3)`
 
 ### Requirement: A write is never sent again
 io-http's layer, which a session holds, SHALL send a request lost with a reused connection, before any byte of its response, once more only when its method is safe (GET for this crate). A write (POST, PUT, PATCH, DELETE), every `gmail_batch` included, lost that way SHALL fail with the network error that lost it, written once, which `GmailSendError::http_send_error` finds: its first attempt may have landed, so the caller reads the resource again before sending it again, a landed `messages.send` sending the mail twice, a landed delete reading as a 404. The docs of `GmailRun` SHALL say so.

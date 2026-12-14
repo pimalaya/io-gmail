@@ -98,3 +98,20 @@ pub enum GmailFilterSizeComparison {
     #[serde(other, skip_serializing)]
     Unknown,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::from_str;
+
+    use crate::v1::rest::settings::filters::{GmailFilter, GmailFilterSizeComparison};
+
+    #[test]
+    fn reads_a_size_comparison_it_does_not_know() {
+        let filter = r#"{"id":"f1","criteria":{"size":10,"sizeComparison":"equal"}}"#;
+        let filter: GmailFilter = from_str(filter).unwrap();
+        assert_eq!(
+            filter.criteria.unwrap().size_comparison,
+            Some(GmailFilterSizeComparison::Unknown)
+        );
+    }
+}

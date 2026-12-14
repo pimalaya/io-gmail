@@ -196,3 +196,29 @@ pub enum GmailVerificationStatus {
     #[serde(other, skip_serializing)]
     Unknown,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::from_str;
+
+    use crate::v1::rest::settings::{
+        GmailAutoForwarding, GmailDisposition, GmailExpungeBehavior, GmailImapSettings,
+        GmailPopAccessWindow, GmailPopSettings,
+    };
+
+    #[test]
+    fn reads_setting_values_it_does_not_know() {
+        let forwarding = r#"{"enabled":true,"disposition":"snooze"}"#;
+        let forwarding: GmailAutoForwarding = from_str(forwarding).unwrap();
+        assert_eq!(forwarding.disposition, Some(GmailDisposition::Unknown));
+
+        let imap = r#"{"enabled":true,"expungeBehavior":"shred"}"#;
+        let imap: GmailImapSettings = from_str(imap).unwrap();
+        assert_eq!(imap.expunge_behavior, Some(GmailExpungeBehavior::Unknown));
+
+        let pop = r#"{"accessWindow":"lastWeek","disposition":"snooze"}"#;
+        let pop: GmailPopSettings = from_str(pop).unwrap();
+        assert_eq!(pop.access_window, Some(GmailPopAccessWindow::Unknown));
+        assert_eq!(pop.disposition, Some(GmailDisposition::Unknown));
+    }
+}

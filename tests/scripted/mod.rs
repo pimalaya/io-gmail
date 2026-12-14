@@ -1,77 +1,27 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
-//! Hosts running a coroutine against canned answers, and canned HTTP
-//! response builders, so no test needs a network.
-//!
-//! [`run`] runs a coroutine inside io-http's real layer, on a test
-//! catalogue over the canned net module of [`net`], against canned
-//! response bytes, giving the bytes it wrote; [`script`] answers each
-//! request with the next canned reply of its kind, keeping the requests
-//! asked, in the shape every HTTP crate of the family shares.
+//! [`script`] drives a coroutine by hand: each request it asks is answered
+//! in process with the next canned reply of its kind, the requests asked
+//! kept, with no socket, peer or host module; [`refused`] gives the output
+//! of a coroutine that completes before asking anything. The reply and
+//! response builders shape the canned answers.
 
 #![allow(dead_code)]
-
-pub mod net;
 
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{ReadBufferNone, ReadBuffers},
+    buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
-    run::Run as _,
 };
 use io_http::{
     coroutine::{Http, HttpOutput, HttpSendError, HttpYield},
-    layer::{HttpLayer, http_layer},
     rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
 };
 
 /// The vocabulary token the tests run the coroutines with.
 pub const IO: Io<Http> = Io::new();
-
-/// A blocking catalogue over the canned net module.
-pub mod blocking {
-    io_free::app! {
-        net: crate::scripted::net;
-    }
-}
-
-/// An asynchronous catalogue over the canned net module.
-pub mod futures {
-    io_free::app_async! {
-        net: crate::scripted::net;
-    }
-}
-
-/// Runs the coroutine to completion inside io-http's layer against one
-/// canned response, returning its output and everything it wrote.
-pub fn run<F: Future>(coroutine: F, response: &[u8]) -> (F::Output, Vec<u8>) {
-    layered(coroutine, &[response])
-}
-
-/// Runs `coroutine` inside io-http's layer on a blocking catalogue whose
-/// net module hands the canned `reads` in order, then the end of the
-/// stream; gives the output and the bytes written.
-///
-/// The layer probes no idle connection, so the reads go to whichever
-/// exchange asks next.
-pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>) {
-    let mut app = blocking::App::new(&());
-    app.buffers = ReadBuffers::new(64, 64 * 1024 * 1024);
-    let responses = reads.iter().map(|read| read.to_vec());
-    app.modules.net.responses.extend(responses);
-
-    let mut layer = HttpLayer::default();
-    layer.probe = false;
-
-    let output = app.run(|io| async move {
-        let inner = pin!(coroutine);
-        http_layer(io, inner, &mut layer).await
-    });
-
-    (output, app.modules.net.written)
-}
 
 /// What a scripted run gave.
 pub struct Run<T> {
@@ -211,73 +161,6 @@ pub fn json(status: u16, body: &str) -> HttpResponse {
         headers: vec![("content-type".into(), "application/json".into())],
         body: body.as_bytes().to_vec(),
     }
-}
-
-/// Builds a keep-alive HTTP response carrying a JSON body.
-pub fn json_response(status_line: &str, body: &str) -> Vec<u8> {
-    http_response(
-        status_line,
-        &[
-            ("Connection", "keep-alive"),
-            ("Content-Type", "application/json"),
-        ],
-        body.as_bytes(),
-    )
-}
-
-/// Builds a bodiless HTTP response closing the connection.
-pub fn empty_response(status_line: &str) -> Vec<u8> {
-    http_response(status_line, &[("Connection", "close")], &[])
-}
-
-/// Builds an HTTP response with the given headers and body.
-pub fn http_response(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-    let mut response = Vec::new();
-    response.extend_from_slice(status_line.as_bytes());
-    response.extend_from_slice(b"\r\n");
-
-    for (name, value) in headers {
-        response.extend_from_slice(name.as_bytes());
-        response.extend_from_slice(b": ");
-        response.extend_from_slice(value.as_bytes());
-        response.extend_from_slice(b"\r\n");
-    }
-
-    response.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
-    response.extend_from_slice(body);
-    response
-}
-
-/// Builds a keep-alive Gmail batch answer: a `multipart/mixed` body
-/// under the given boundary.
-pub fn batch_response(boundary: &str, body: &str) -> Vec<u8> {
-    let content_type = format!("multipart/mixed; boundary={boundary}");
-    http_response(
-        "HTTP/1.1 200 OK",
-        &[
-            ("Connection", "keep-alive"),
-            ("Content-Type", &content_type),
-        ],
-        body.as_bytes(),
-    )
-}
-
-/// Builds one part of a Gmail batch answer, the way Google writes it:
-/// the part headers, then the inner HTTP response with a JSON body.
-pub fn batch_part(boundary: &str, id: &str, status_line: &str, json: &str) -> String {
-    format!(
-        "--{boundary}\r\n\
-         Content-Type: application/http\r\n\
-         Content-ID: <response-{id}>\r\n\
-         \r\n\
-         {status_line}\r\n\
-         Content-Type: application/json; charset=UTF-8\r\n\
-         Vary: Origin\r\n\
-         Vary: X-Origin\r\n\
-         Vary: Referer\r\n\
-         \r\n\
-         {json}\r\n"
-    )
 }
 
 fn name(ask: &HttpYield) -> String {

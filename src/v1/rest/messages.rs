@@ -245,3 +245,27 @@ pub enum GmailInternalDateSource {
     /// The internal date comes from the Date header of the message.
     DateHeader,
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::v1::rest::messages::{decode_raw, encode_raw};
+
+    #[test]
+    fn round_trips_raw_messages() {
+        let raw = b"Subject: test\r\n\r\nhello";
+        assert_eq!(decode_raw(&encode_raw(raw)).unwrap(), raw);
+    }
+
+    #[test]
+    fn decodes_padded_and_wrapped_raw_messages() {
+        assert_eq!(decode_raw("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_raw("SGVs\nbG8=\r\n").unwrap(), b"Hello");
+    }
+
+    /// `+` and `/` belong to the standard alphabet, not base64url.
+    #[test]
+    fn refuses_raw_messages_outside_base64url() {
+        assert!(decode_raw("Pz8+Pz8/").is_err());
+        assert!(decode_raw("SGVs!bG8").is_err());
+    }
+}

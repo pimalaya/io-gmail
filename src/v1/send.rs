@@ -621,3 +621,256 @@ pub(crate) fn gmail_authorization(http_auth: &SecretString) -> Result<String, Gm
 
     Ok(authorization)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{boxed::Box, format, string::ToString, vec, vec::Vec};
+
+    use io_http::{coroutine::HttpSendError, rfc9112::send::Http11SendError};
+    use io_net::NetError;
+    use secrecy::SecretString;
+    use serde_json::from_str;
+    use url::Url;
+
+    use crate::v1::send::{
+        GmailApiError, GmailSendError, gmail_api_url, gmail_request, parse_api_error,
+    };
+
+    fn api_error(status: u16, body: &str) -> GmailSendError {
+        GmailSendError::Api(Box::new(GmailApiError::parse(status, body.as_bytes())))
+    }
+
+    fn limited(code: u16, reason: &str, status: &str) -> GmailSendError {
+        api_error(
+            code,
+            &format!(
+                r#"{{"error":{{"code":{code},"message":"limited","errors":[{{"domain":"usageLimits","reason":"{reason}","message":"limited"}}],"status":"{status}"}}}}"#
+            ),
+        )
+    }
+
+    #[test]
+    fn parses_error_envelope() {
+        let (status, message) =
+            parse_api_error(400, br#"{"error":{"code":401,"message":"bad token"}}"#);
+        assert_eq!(status, 401);
+        assert_eq!(message, "bad token");
+    }
+
+    #[test]
+    fn falls_back_when_message_missing() {
+        let (status, message) = parse_api_error(403, br#"{"error":{"code":403}}"#);
+        assert_eq!(status, 403);
+        assert_eq!(message, "unknown Gmail API error");
+    }
+
+    #[test]
+    fn handles_non_json_error_body() {
+        let (status, message) = parse_api_error(502, b"upstream failure");
+        assert_eq!(status, 502);
+        assert_eq!(message, "upstream failure");
+    }
+
+    #[test]
+    fn summarizes_non_json_error_bodies() {
+        let page = format!(
+            "<html><head><title>502 Bad Gateway</title></head><body>{}</body></html>",
+            "<p>upstream failure</p>".repeat(1000)
+        );
+        let (_, message) = parse_api_error(502, page.as_bytes());
+        assert_eq!(message, "502 Bad Gateway");
+
+        let (_, message) = parse_api_error(502, b"<p>upstream\n  <b>failure</b></p>");
+        assert_eq!(message, "upstream failure");
+
+        let (_, message) = parse_api_error(502, "x".repeat(10_000).as_bytes());
+        assert_eq!(message, format!("{}…", "x".repeat(200)));
+    }
+
+    #[test]
+    fn keeps_google_error_codes() {
+        let err = api_error(
+            403,
+            r#"{
+  "error": {
+    "code": 403,
+    "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123456789'.",
+    "errors": [
+      {
+        "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123456789'.",
+        "domain": "usageLimits",
+        "reason": "rateLimitExceeded"
+      }
+    ],
+    "status": "PERMISSION_DENIED",
+    "details": [
+      {
+        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+        "reason": "RATE_LIMIT_EXCEEDED",
+        "domain": "googleapis.com",
+        "metadata": {
+          "quota_limit": "UnitsPerMinutePerUser",
+          "service": "gmail.googleapis.com",
+          "consumer": "projects/123456789"
+        }
+      }
+    ]
+  }
+}"#,
+        );
+        let api = err.api().unwrap();
+
+        assert_eq!(api.status, 403);
+        assert_eq!(api.reasons, ["rateLimitExceeded"]);
+        assert_eq!(api.google_status.as_deref(), Some("PERMISSION_DENIED"));
+        assert_eq!(api.detail_reasons, ["RATE_LIMIT_EXCEEDED"]);
+        assert!(err.is_rate_limited());
+        assert!(err.is_retryable());
+        assert!(!err.is_not_found());
+    }
+
+    #[test]
+    fn tells_rate_limits_from_daily_quota() {
+        let user = limited(403, "userRateLimitExceeded", "PERMISSION_DENIED");
+        assert!(user.is_rate_limited());
+
+        let quota = limited(403, "quotaExceeded", "PERMISSION_DENIED");
+        assert!(quota.is_rate_limited());
+
+        let concurrent = limited(429, "rateLimitExceeded", "RESOURCE_EXHAUSTED");
+        assert!(concurrent.is_rate_limited());
+
+        let daily = limited(403, "dailyLimitExceeded", "PERMISSION_DENIED");
+        assert!(daily.api().unwrap().has_reason("dailyLimitExceeded"));
+        assert!(!daily.is_rate_limited());
+        assert!(!daily.is_retryable());
+
+        let denied = limited(403, "insufficientPermissions", "PERMISSION_DENIED");
+        assert!(!denied.is_rate_limited());
+
+        let details_only = api_error(
+            403,
+            r#"{"error":{"code":403,"message":"limited","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
+        );
+        assert!(details_only.is_rate_limited());
+
+        let body = br#"{"error":{"code":503,"message":"The service is currently unavailable.","status":"UNAVAILABLE"}}"#;
+        let mut unavailable = GmailApiError::parse(503, body);
+        unavailable.method = "GET".into();
+        let unavailable = GmailSendError::Api(Box::new(unavailable));
+        assert!(!unavailable.is_rate_limited());
+        assert!(unavailable.is_retryable());
+    }
+
+    #[test]
+    fn tells_expired_history_cursor() {
+        let err = api_error(
+            404,
+            r#"{"error":{"code":404,"message":"Requested entity was not found.","errors":[{"message":"Requested entity was not found.","domain":"global","reason":"notFound"}],"status":"NOT_FOUND"}}"#,
+        );
+
+        assert!(err.is_history_expired());
+        assert!(err.is_not_found());
+        assert!(!err.is_retryable());
+        assert_eq!(
+            err.api().unwrap().google_status.as_deref(),
+            Some("NOT_FOUND")
+        );
+    }
+
+    /// A request the layer refuses before any byte of it was sent (a method
+    /// that is no token, a scheme it does not speak) is no failure of the
+    /// exchange: `http_send_error` gives `None` for it.
+    #[test]
+    fn http_send_error_is_none_for_a_refusal() {
+        let auth = SecretString::from("Bearer fake-token");
+        let url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me/profile").unwrap();
+        let request = gmail_request(&auth, "GE T", url).unwrap();
+        let refusal = request.to_http_11_vec().unwrap_err();
+        let err = GmailSendError::from(HttpSendError::Send(Http11SendError::from(refusal)));
+        assert!(err.http_send_error().is_none(), "{err:?}");
+
+        let scheme = HttpSendError::UrlUnsupportedScheme("ftp".into());
+        let err = GmailSendError::from(scheme);
+        assert!(err.http_send_error().is_none(), "{err:?}");
+    }
+
+    #[test]
+    fn empty_and_dot_segments_are_refused() {
+        for id in ["", ".", ".."] {
+            let result = gmail_api_url(&["users", "me", "labels", id]);
+
+            assert!(
+                matches!(result, Err(GmailSendError::InvalidRequest(_))),
+                "id {id:?} got: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segments_the_url_would_alter_are_refused() {
+        for id in [".\t.", "\n..", "Label\t_1", "Label_1\r\n"] {
+            let result = gmail_api_url(&["users", "me", "labels", id]);
+
+            assert!(
+                matches!(result, Err(GmailSendError::InvalidRequest(_))),
+                "id {id:?} got: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_segment_stays_one_path_segment() {
+        let url = gmail_api_url(&["users", "me", "labels", "Label_1?x=1#f/../2"]).unwrap();
+
+        assert_eq!(
+            url.as_str(),
+            "https://gmail.googleapis.com/gmail/v1/users/me/labels/Label_1%3Fx=1%23f%2F..%2F2"
+        );
+        assert_eq!(url.query(), None);
+        assert_eq!(url.fragment(), None);
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        let auth = SecretString::from("Bearer fake\r\nX-Injected: 1");
+        let url = gmail_api_url(&["users", "me", "profile"]).unwrap();
+        let result = gmail_request(&auth, "GET", url);
+
+        assert!(matches!(result, Err(GmailSendError::InvalidRequest(_))));
+    }
+
+    /// Each message of an error's chain says its own level only: none
+    /// repeats the message of a source below it, which a caller prints
+    /// by walking `source()`.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = || from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || Url::parse("no scheme").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(GmailSendError::Send(lost())),
+            Box::new(GmailSendError::SerializeRequest(json())),
+            Box::new(GmailSendError::ParseResponse(json())),
+            Box::new(GmailSendError::ParseUrl(url())),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
+}

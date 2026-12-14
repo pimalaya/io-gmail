@@ -106,3 +106,30 @@ pub enum GmailLabelType {
     #[serde(other, skip_serializing)]
     Unknown,
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::from_str;
+
+    use crate::v1::rest::{
+        labels::{GmailLabel, GmailLabelListVisibility, GmailLabelType},
+        messages::GmailMessageListVisibility,
+    };
+
+    #[test]
+    fn reads_label_values_it_does_not_know() {
+        let label = r#"{"id":"Label_1","name":"todo","type":"shared","messageListVisibility":"dim","labelListVisibility":"labelShowIfStarred"}"#;
+        let label: GmailLabel = from_str(label).unwrap();
+
+        assert_eq!(label.id, "Label_1");
+        assert_eq!(label.label_type, Some(GmailLabelType::Unknown));
+        assert_eq!(
+            label.message_list_visibility,
+            Some(GmailMessageListVisibility::Unknown)
+        );
+        assert_eq!(
+            label.label_list_visibility,
+            Some(GmailLabelListVisibility::Unknown)
+        );
+    }
+}

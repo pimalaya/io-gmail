@@ -289,3 +289,33 @@ struct Cycle {
     labels_added: Vec<GmailHistoryLabel>,
     labels_removed: Vec<GmailHistoryLabel>,
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::string::ToString;
+
+    use io_http::coroutine::HttpSendError;
+    use io_net::NetError;
+
+    use crate::v1::{history_poll::GmailHistoryPollError, send::GmailSendError};
+
+    /// The message of a round's error says its own level only, never the
+    /// message of its source.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let lost = HttpSendError::Connect(NetError::Eof);
+        let err = GmailHistoryPollError::from(GmailSendError::Send(lost));
+        let top = err.to_string();
+        let mut cur = err.source();
+
+        while let Some(source) = cur {
+            assert!(
+                !top.contains(&source.to_string()),
+                "{top:?} repeats {source}"
+            );
+            cur = source.source();
+        }
+    }
+}
