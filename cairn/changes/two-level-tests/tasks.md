@@ -34,7 +34,7 @@ Carried out on 2026-12-14 (log cairn/log/2026-12-14-two-level-tests.md). Ruling 
 | tests/coroutines.rs `updates_label_with_patch` | io-gmail tests/gmail.rs `gmail` (step `labels`) |
 | tests/client.rs `commands_lent_one_session_share_its_connection` | io-http tests/layer.rs `reuse_probe_asks_a_zero_timeout` |
 | tests/client.rs `a_history_poll_round_surfaces_a_stream_failure` | io-http tests/layer.rs (lost read mapped to `HttpSendError::Net`), io-gmail tests/client.rs `http_send_error_tells_the_network_from_a_refusal` |
-| tests/client.rs `a_command_runs_on_an_async_catalogue` | io-random-std tests/random.rs `a_library_command_runs_on_an_async_catalogue`, io-free tests/app_async.rs `an_async_catalogue_runs_a_fronted_connect` (also io-random-std tests/random.rs, same name) |
+| tests/client.rs `a_command_runs_on_an_async_catalogue` | io-random-std tests/random.rs `a_library_command_runs_on_an_async_catalogue`, io-free tests/app_async.rs `an_async_catalogue_runs_a_fronted_connect` |
 | tests/client.rs `generic_coroutines_run_through_the_session` (F, integration) | io-gmail tests/gmail.rs `gmail` (step `caller_coroutines`) |
 | tests/history_poll.rs `a_response_never_asked_fails_the_script` | none needed: it pinned the hand driver itself |
 | tests/memory.rs, `layered` half | io-http tests/alloc.rs `layer_body_held_once` |
