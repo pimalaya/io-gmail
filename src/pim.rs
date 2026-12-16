@@ -14,7 +14,6 @@ use alloc::{
     vec::Vec,
 };
 
-use chrono::{DateTime, FixedOffset};
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
@@ -22,10 +21,11 @@ use io_pim::{
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, pim_flags},
-        header::pim_message_id,
+        header::{pim_date, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
-            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+            PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_level,
+            pim_mailbox_resolve,
         },
         message::{PimMessageAdd, PimSubmit},
     },
@@ -141,35 +141,12 @@ impl GmailPimBackend {
         mailbox: &str,
     ) -> Result<String> {
         let labels = self.labels(io).await?;
-        if labels.iter().any(|label| label.id == mailbox) {
-            return Ok(mailbox.to_string());
-        }
-
-        let ids = |keep: &dyn Fn(&GmailLabel) -> bool| {
-            let kept = labels.iter().filter(|label| keep(label));
-            Vec::from_iter(kept.map(|label| label.id.clone()))
-        };
-        let named = ids(&|label| label.name == mailbox);
-        let known = PimMailboxRole::known(mailbox);
-        let roled = ids(&|label| known.is_some() && role(&label.id) == known);
-
-        match (named.as_slice(), roled.as_slice()) {
-            ([id], _) | ([], [id]) => Ok(id.clone()),
-            ([], []) => Err(PimError::new(
-                PimErrorCode::MailboxNotFound,
-                format!("Gmail has no label `{mailbox}`, by id, name or role"),
-            )),
-            ([], ids) => Err(backend(format!(
-                "Several mailboxes carry the `{role}` role ({}): pass the mailbox id, or set \
-                `mailbox.alias.{role}` in your configuration",
-                ids.join(", "),
-                role = known.map_or("", PimMailboxRole::name),
-            ))),
-            (ids, _) => Err(backend(format!(
-                "Several mailboxes are named `{mailbox}` ({}): pass the mailbox id",
-                ids.join(", ")
-            ))),
-        }
+        let listed = labels
+            .iter()
+            .map(|l| (l.id.as_str(), Some(l.name.as_str()), role(&l.id)));
+        let text = format!("Gmail has no label `{mailbox}`, by id, name or role");
+        let not_found = || PimError::new(PimErrorCode::MailboxNotFound, text);
+        pim_mailbox_resolve(mailbox, listed)?.ok_or_else(not_found)
     }
 
     /// The thread of the first `In-Reply-To:` parent of `message` the
@@ -295,10 +272,8 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for GmailPimBackend {
             match session.run(io, get).await {
                 Ok(full) => mailboxes.push(mailbox(full)),
                 Err(err) if err.api().is_some() => {
-                    let err = failed(err);
                     let text = "Cannot count the messages of the label";
-                    let mut item = PimError::new(PimErrorCode::MailboxUnreadable, text);
-                    item.sources = iter::once(err.text).chain(err.sources).collect();
+                    let item = failed(err).wrap(PimErrorCode::MailboxUnreadable, text);
                     errors.push((Some(label.id.clone()), item));
                     mailboxes.push(mailbox(label));
                 }
@@ -347,12 +322,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for GmailPimBackend {
         match session.run(io, create).await {
             Ok(created) => Ok((Some(created.id), name.to_string())),
             Err(err) if err.api().is_some_and(|api| api.status == 409) => {
-                let text = format!("Cannot create mailbox `{}`: it exists already", label.name);
-                Err(PimError::wrapped(
-                    PimErrorCode::MailboxDuplicate,
-                    text,
-                    &err,
-                ))
+                Err(pim_mailbox_duplicate(&label.name, Some(&err)))
             }
             Err(err) => Err(failed(err)),
         }
@@ -630,40 +600,19 @@ fn envelope(message: GmailMessage) -> PimEnvelope {
         });
         Vec::from_iter(mailboxes)
     };
-    let in_reply_to = header("In-Reply-To").unwrap_or_default();
-    let in_reply_to = match in_reply_to.contains('<') {
-        true => Vec::from_iter(in_reply_to.split('<').filter_map(|rest| {
-            let (id, _) = rest.split_once('>')?;
-            pim_message_id(id)
-        })),
-        false => Vec::from_iter(in_reply_to.split_whitespace().filter_map(pim_message_id)),
-    };
 
     PimEnvelope {
         message_id: header("Message-ID").and_then(pim_message_id),
-        in_reply_to,
+        in_reply_to: pim_message_ids(header("In-Reply-To").unwrap_or_default()),
         flags,
         subject: header("Subject").map(String::from),
         from: addresses("From"),
         to: addresses("To"),
-        date: header("Date").and_then(date),
+        date: header("Date").and_then(pim_date),
         size: message.size_estimate,
         has_attachment: None,
         id: message.id,
     }
-}
-
-/// An RFC 2822 date, read again without its day of week when chrono
-/// refuses it, as many senders get the day wrong.
-fn date(raw: &str) -> Option<DateTime<FixedOffset>> {
-    let raw = raw.trim();
-    let weekless = match raw.split_once(", ") {
-        Some((day, rest)) if day.len() == 3 && day.bytes().all(|b| b.is_ascii_alphabetic()) => rest,
-        _ => raw,
-    };
-    let date = DateTime::parse_from_rfc2822(raw);
-    date.or_else(|_| DateTime::parse_from_rfc2822(weekless))
-        .ok()
 }
 
 /// The item error of a message a batched `messages.get` failed on:
@@ -678,11 +627,10 @@ fn unanswered(err: GmailBatchResponseError) -> PimError {
                 .chain(api.reasons.iter().map(|reason| sanitize(reason)))
                 .collect(),
         },
-        GmailBatchResponseError::ParseResponse(_) => PimError {
-            code: PimErrorCode::MessageUnreadable,
-            text: String::from("Cannot parse the Gmail message"),
-            sources: vec![err.to_string()],
-        },
+        GmailBatchResponseError::ParseResponse(_) => {
+            let text = "Cannot parse the Gmail message";
+            backend(err).wrap(PimErrorCode::MessageUnreadable, text)
+        }
         GmailBatchResponseError::Missing => backend(err),
     }
 }
