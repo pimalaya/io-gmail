@@ -1245,3 +1245,363 @@ fn flag_q(clause: &PimSearchFilter, flag: &PimFlag) -> Result<&'static str> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, pin::pin};
+
+    use alloc::{boxed::Box, collections::VecDeque, string::String, vec, vec::Vec};
+
+    use chrono::NaiveDate;
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+        vocab,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::{
+        mail::{
+            flag::{PimFlag, PimFlagIana, PimFlagOp},
+            search::{PimSearchFilter, PimSearchText},
+            vacation::PimVacationGet,
+        },
+        secret::PimSecret,
+    };
+    use io_process::ProcessExec;
+    use secrecy::SecretString;
+    use serde_json::json;
+
+    use crate::{
+        pim::*,
+        v1::{batch::GmailBatchResponseError, client::GmailSession, send::GmailApiError},
+    };
+
+    vocab! {
+        Hand, HandYield, HandOutput {
+            Net(group io_net::net_group),
+            Process(ProcessExec),
+        }
+    }
+
+    const IO: Io<Hand> = Io::new();
+
+    /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
+    /// each read the next of `reads`: its output and what it wrote.
+    fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
+        let mut reads = VecDeque::from_iter(reads.iter());
+        let mut written = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                HandYield::Net(NetYield::Connect(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
+                }
+                HandYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(HandOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                HandYield::Net(NetYield::Read(params)) => {
+                    let chunk = reads.pop_front().map(Vec::as_slice).unwrap_or_default();
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    spare[..chunk.len()].copy_from_slice(chunk);
+                    answer.filled(params.handle, chunk.len());
+                }
+                HandYield::Net(NetYield::Close(_)) => {
+                    answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
+                }
+                _ => panic!("a kept session asks no other request"),
+            }
+        };
+
+        assert!(reads.is_empty(), "{} reads never asked", reads.len());
+        (output, String::from_utf8(written).unwrap())
+    }
+
+    /// An HTTP response of `status` carrying `body`.
+    fn http(status: &str, body: &str) -> Vec<u8> {
+        let len = body.len();
+        format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
+    }
+
+    /// A backend over a kept session.
+    fn backend() -> GmailPimBackend {
+        let mut session = GmailSession::new(SecretString::from("Bearer t"));
+        session.layer.probe = false;
+        let config = GmailPimConfig {
+            token: PimSecret::Raw(SecretString::from("t")),
+            user_id: String::from("me"),
+            alpn: Vec::new(),
+        };
+        GmailPimBackend {
+            config,
+            session: Some(session),
+            sent: None,
+        }
+    }
+
+    fn api(status: u16, message: &str, reason: &str) -> GmailApiError {
+        let body = json!({
+            "error": {
+                "code": status,
+                "message": message,
+                "errors": [{ "reason": reason }],
+            },
+        });
+        GmailApiError::parse(status, body.to_string().as_bytes())
+    }
+
+    /// The window reads epoch milliseconds into UTC, any other value kept
+    /// as Gmail wrote it.
+    #[test]
+    fn vacation_dates_read_from_epoch_millis_or_are_kept_raw() {
+        let settings = json!({
+            "enableAutoReply": true,
+            "responseSubject": "Away",
+            "startTime": "1795478400000",
+            "endTime": "soon",
+        });
+        let response = http("200 OK", &settings.to_string());
+        let mut backend = backend();
+        let (got, written) = hand(&[response], backend.vacation_get(IO));
+        assert!(written.starts_with("GET /gmail/v1/users/me/settings/vacation "));
+        let Ok(got) = got else {
+            panic!("the vacation was not read");
+        };
+        assert!(got.enabled);
+        assert_eq!(Some("2026-11-24T00:00:00Z"), got.start.as_deref());
+        assert_eq!(Some("soon"), got.end.as_deref());
+        assert_eq!(Some("Away"), got.subject.as_deref());
+    }
+
+    #[test]
+    fn a_refused_request_is_coded_by_gmail_refusal() {
+        let code = |status: &str, message: &str, reason: &str| {
+            let body = json!({ "error": { "message": message, "errors": [{ "reason": reason }] } });
+            let mut backend = backend();
+            let response = http(status, &body.to_string());
+            match hand(&[response], backend.vacation_get(IO)).0 {
+                Ok(_) => panic!("expected a refusal"),
+                Err(err) => err.code.name(),
+            }
+        };
+        assert_eq!(
+            "permission-denied",
+            code("403 Forbidden", "Nope", "forbidden")
+        );
+        let limited = code("403 Forbidden", "Slow down", "userRateLimitExceeded");
+        assert_eq!("rate-limited", limited);
+        assert_eq!("backend", code("400 Bad Request", "Bad", "invalid"));
+    }
+
+    /// A daily limit is a rate limit by reason or by text, except the
+    /// unauthenticated one a missing token meets.
+    #[test]
+    fn a_refusal_codes_rate_limits_daily_limits_and_403() {
+        let code = |err: GmailApiError| refusal(&err).map(PimErrorCode::name);
+        let limited = Some("rate-limited");
+
+        assert_eq!(limited, code(api(429, "Slow", "x")));
+        assert_eq!(limited, code(api(403, "Slow", "rateLimitExceeded")));
+        assert_eq!(limited, code(api(400, "x", "dailyLimitExceeded")));
+        assert_eq!(limited, code(api(403, "Daily Limit Exceeded", "x")));
+        assert_eq!(limited, code(api(403, "Quota exceeded per day", "x")));
+        let unauthenticated = api(403, "Daily Limit for Unauthenticated Use Exceeded", "x");
+        assert_eq!(Some("permission-denied"), code(unauthenticated));
+        assert_eq!(None, code(api(500, "Boom", "backendError")));
+    }
+
+    #[test]
+    fn a_batched_call_failed_is_an_item_error_coded_by_its_refusal() {
+        let code = |status, message: &str| {
+            let err = unanswered(GmailBatchResponseError::Api(api(status, message, "r\u{7}")));
+            (err.code.name(), err.text, err.sources)
+        };
+        let missing = (
+            "message-not-found",
+            String::from("Gmail refused the message: Not \u{fffd}found"),
+            vec![String::from("HTTP 404"), String::from("r\u{fffd}")],
+        );
+        assert_eq!(missing, code(404, "Not \u{1b}found"));
+        assert_eq!("message-not-found", code(400, "Invalid id value").0);
+        assert_eq!("backend", code(400, "Invalid id").0);
+        assert_eq!("permission-denied", code(403, "No").0);
+
+        let err = unanswered(GmailBatchResponseError::Missing);
+        let text = "Gmail batch answer holds no response for this call";
+        assert_eq!(("backend", String::from(text)), (err.code.name(), err.text));
+    }
+
+    #[test]
+    fn system_labels_are_roles_and_flags() {
+        assert_eq!(Some(PimMailboxRole::Inbox), role("INBOX"));
+        assert_eq!(Some(PimMailboxRole::Junk), role("SPAM"));
+        assert_eq!(Some(PimMailboxRole::Flagged), role("STARRED"));
+        assert_eq!(Some(PimMailboxRole::Important), role("IMPORTANT"));
+        assert_eq!(None, role("CATEGORY_SOCIAL"));
+        assert_eq!(None, role("Label_1"));
+
+        let raw = |labels: &[&str]| {
+            let labels = Vec::from_iter(labels.iter().map(|label| String::from(*label)));
+            Vec::from_iter(flags(&labels).into_iter().map(|flag| flag.raw))
+        };
+        assert_eq!(vec!["\\Seen"], raw(&["INBOX", "Label_1"]));
+        let all = raw(&["UNREAD", "STARRED", "IMPORTANT", "DRAFT", "SPAM"]);
+        assert_eq!(vec!["\\Flagged", "\\Draft", "$Junk", "$Important"], all);
+    }
+
+    fn patch(flags: &[&str], op: PimFlagOp) -> (Vec<String>, Vec<String>) {
+        let flags = Vec::from_iter(flags.iter().map(|flag| PimFlag::from_raw(*flag)));
+        labels(&flags, op)
+    }
+
+    fn names(labels: &[&str]) -> Vec<String> {
+        Vec::from_iter(labels.iter().map(|label| String::from(*label)))
+    }
+
+    #[test]
+    fn a_flag_write_adds_and_removes_system_labels_seen_inverted() {
+        let added = patch(
+            &["\\Seen", "\\Flagged", "Work", "\\Answered"],
+            PimFlagOp::Add,
+        );
+        assert_eq!((names(&["STARRED", "Work"]), names(&["UNREAD"])), added);
+        let removed = patch(&["\\Seen", "$Junk"], PimFlagOp::Remove);
+        assert_eq!((names(&["UNREAD"]), names(&["SPAM"])), removed);
+
+        let set = patch(&["\\Flagged", "\\Draft", "Work"], PimFlagOp::Set);
+        let add = names(&["UNREAD", "STARRED", "Work"]);
+        assert_eq!((add, names(&["IMPORTANT", "SPAM"])), set);
+    }
+
+    /// v3 bug kept: `\Draft` maps to `DRAFT` on add and remove although
+    /// Gmail refuses it from a client.
+    #[test]
+    fn a_draft_flag_added_or_removed_names_the_draft_label() {
+        let added = patch(&["\\Draft"], PimFlagOp::Add);
+        assert_eq!((names(&["DRAFT"]), names(&[])), added);
+        let removed = patch(&["\\Draft"], PimFlagOp::Remove);
+        assert_eq!((names(&[]), names(&["DRAFT"])), removed);
+    }
+
+    fn text(text: &str) -> PimSearchText {
+        PimSearchText {
+            text: String::from(text),
+            phrase: false,
+            prefix: false,
+        }
+    }
+
+    fn day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()
+    }
+
+    /// A `-` only prefixes a leaf, De Morgan expanding the rest; a day
+    /// reads as UTC seconds.
+    #[test]
+    fn a_search_lowers_to_q_negations_on_leaves_only() {
+        use PimSearchFilter as Q;
+
+        let q = |filter: &Q| gmail_q(filter).unwrap();
+        let from = || Box::new(Q::From(text("bob")));
+        let subject = || Box::new(Q::Subject(text("hi there")));
+
+        assert_eq!(
+            "from:bob subject:\"hi there\"",
+            q(&Q::And(from(), subject()))
+        );
+        let neither = Q::Not(Box::new(Q::Or(from(), subject())));
+        assert_eq!("-from:bob -subject:\"hi there\"", q(&neither));
+        let both = Q::Not(Box::new(Q::And(from(), Box::new(Q::Attachment))));
+        assert_eq!("{-from:bob -has:attachment}", q(&both));
+        let either = Q::Or(Box::new(Q::And(from(), subject())), Box::new(Q::Attachment));
+        assert_eq!(
+            "{(from:bob subject:\"hi there\") has:attachment}",
+            q(&either)
+        );
+
+        assert_eq!("after:1795478399 before:1795564800", q(&Q::Date(day())));
+        let not_on = Q::Not(Box::new(Q::Date(day())));
+        assert_eq!("{-after:1795478399 -before:1795564800}", q(&not_on));
+        assert_eq!("after:1795564799", q(&Q::AfterDate(day())));
+        assert_eq!(
+            "-before:1795478400",
+            q(&Q::Not(Box::new(Q::BeforeDate(day()))))
+        );
+
+        let address = Q::Address(text("bob@x"));
+        assert_eq!("{from:bob@x to:bob@x cc:bob@x bcc:bob@x}", q(&address));
+        let junk = Q::Flag(PimFlag::from_iana(PimFlagIana::Junk));
+        assert_eq!("in:spam", q(&junk));
+        let mid = Q::MessageId(String::from("a-b@x"));
+        assert_eq!("rfc822msgid:\"a-b@x\"", q(&mid));
+        let operators = Q::Body(text("cats OR (dogs)"));
+        assert_eq!("\"cats or dogs\"", q(&operators));
+    }
+
+    #[test]
+    fn a_prefix_a_wordless_pattern_and_an_unpaired_flag_are_refused() {
+        use PimSearchFilter as Q;
+
+        let refused = |filter: &Q| match gmail_q(filter) {
+            Ok(q) => panic!("expected a refusal, got {q}"),
+            Err(err) => (err.code.name(), err.text),
+        };
+        let prefix = PimSearchText {
+            prefix: true,
+            ..text("bo")
+        };
+        let (code, text_) = refused(&Q::From(prefix));
+        assert_eq!("search-unsupported", code);
+        assert!(text_.ends_with("Gmail search matches whole words and has no prefix search"));
+        let (_, text_) = refused(&Q::Subject(text("(){}")));
+        assert!(text_.ends_with("Gmail search matches words, and it holds none"));
+        let answered = Q::Flag(PimFlag::from_iana(PimFlagIana::Answered));
+        let (_, text_) = refused(&answered);
+        assert!(text_.ends_with("Gmail search offers no operator for this flag"));
+    }
+
+    /// v3 bug kept: the day after the last of the calendar panics.
+    #[test]
+    #[should_panic]
+    fn a_date_on_the_last_day_of_the_calendar_panics() {
+        let _ = gmail_q(&PimSearchFilter::Date(NaiveDate::MAX));
+    }
+
+    #[test]
+    fn an_envelope_reads_the_headers_gmail_gives_and_the_labels() {
+        let message = json!({
+            "id": "m1",
+            "labelIds": ["INBOX", "STARRED", "UNREAD"],
+            "sizeEstimate": 42,
+            "payload": {
+                "headers": [
+                    { "name": "message-id", "value": "<a@x>" },
+                    { "name": "In-Reply-To", "value": "<b@x> <c@x>" },
+                    { "name": "Subject", "value": "Hi" },
+                    { "name": "From", "value": "Bob <bob@x>, <>" },
+                    { "name": "Date", "value": "Tue, 24 Nov 2026 12:00:00 +0200" },
+                ],
+            },
+        });
+        let envelope = envelope(serde_json::from_value(message).unwrap());
+        assert_eq!("m1", envelope.id);
+        assert_eq!(Some("a@x"), envelope.message_id.as_deref());
+        assert_eq!(vec!["b@x", "c@x"], envelope.in_reply_to);
+        let flags = Vec::from_iter(envelope.flags.iter().map(|flag| flag.raw.as_str()));
+        assert_eq!(vec!["\\Flagged"], flags);
+        assert_eq!(1, envelope.from.len());
+        assert_eq!(Some("Bob"), envelope.from[0].name.as_deref());
+        assert!(envelope.to.is_empty() && envelope.has_attachment.is_none());
+        let date = envelope.date.unwrap().to_rfc3339();
+        assert_eq!("2026-11-24T12:00:00+02:00", date);
+    }
+}
