@@ -23,7 +23,10 @@ use io_pim::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, pim_flags},
         header::pim_message_id,
-        mailbox::{PimMailbox, PimMailboxList, PimMailboxRole, PimMailboxes},
+        mailbox::{
+            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailboxRole, PimMailboxes, pim_mailbox_level,
+        },
         message::{PimMessageAdd, PimSubmit},
     },
     secret::PimSecret,
@@ -40,7 +43,10 @@ use crate::v1::{
     batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch},
     client::GmailSession,
     rest::{
-        labels::{GmailLabel, get::gmail_label_get, list::gmail_label_list},
+        labels::{
+            GmailLabel, create::gmail_label_create, delete::gmail_label_delete,
+            get::gmail_label_get, list::gmail_label_list, patch::gmail_label_patch,
+        },
         messages::{
             GmailInternalDateSource, GmailMessage, GmailMessageFormat, encode_raw,
             insert::gmail_message_insert,
@@ -301,6 +307,113 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for GmailPimBackend {
         }
 
         Ok(PimMailboxes { mailboxes, errors })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for GmailPimBackend {
+    /// Creates the label `name` at the top, or under `parent`, resolved as
+    /// listed, as `<parent>/<name>`, Gmail nesting labels by name; a name a
+    /// label holds already (HTTP 409) is `mailbox-duplicate`.
+    async fn mailbox_create(
+        &mut self,
+        io: Io<V>,
+        name: &str,
+        parent: Option<&str>,
+    ) -> Result<(Option<String>, String)> {
+        let parent = match parent {
+            Some(parent) => Some(self.resolve(io, parent).await?),
+            None => None,
+        };
+        pim_mailbox_level(name, '/')?;
+
+        let session = self.session(io).await?;
+        let full = match parent.as_deref() {
+            Some(id) => {
+                let get =
+                    async |http, auth: &_, user: &_| gmail_label_get(http, auth, user, id).await;
+                let parent = session.run(io, get).await.map_err(failed)?.name;
+                format!("{parent}/{name}")
+            }
+            None => name.to_string(),
+        };
+
+        let label = GmailLabel {
+            name: full,
+            ..Default::default()
+        };
+        let create =
+            async |http, auth: &_, user: &_| gmail_label_create(http, auth, user, &label).await;
+
+        match session.run(io, create).await {
+            Ok(created) => Ok((Some(created.id), name.to_string())),
+            Err(err) if err.api().is_some_and(|api| api.status == 409) => {
+                let text = format!("Cannot create mailbox `{}`: it exists already", label.name);
+                Err(PimError::wrapped(
+                    PimErrorCode::MailboxDuplicate,
+                    text,
+                    &err,
+                ))
+            }
+            Err(err) => Err(failed(err)),
+        }
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for GmailPimBackend {
+    /// Renames the last level of the label, resolved as listed, to `name`
+    /// (`labels.patch`, its colour and visibility kept), and each of its
+    /// sublabels too, Gmail nesting labels by name alone; its id kept.
+    async fn mailbox_rename(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        name: &str,
+    ) -> Result<(Option<String>, String)> {
+        let id = self.resolve(io, mailbox).await?;
+        pim_mailbox_level(name, '/')?;
+
+        let session = self.session(io).await?;
+        let get = async |http, auth: &_, user: &_| gmail_label_get(http, auth, user, &id).await;
+        let current = session.run(io, get).await.map_err(failed)?.name;
+        let renamed = match current.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{name}"),
+            None => name.to_string(),
+        };
+
+        let prefix = format!("{current}/");
+        let labels = self.labels(io).await?.into_iter();
+        let sublabels = labels.filter_map(|label| {
+            let rest = label.name.strip_prefix(&prefix)?;
+            Some((label.id.clone(), format!("{renamed}/{rest}")))
+        });
+        let renames = Vec::from_iter(iter::once((id.clone(), renamed.clone())).chain(sublabels));
+
+        let session = self.session(io).await?;
+        for (id, name) in renames {
+            let label = GmailLabel {
+                id,
+                name,
+                ..Default::default()
+            };
+            let patch =
+                async |http, auth: &_, user: &_| gmail_label_patch(http, auth, user, &label).await;
+            session.run(io, patch).await.map_err(failed)?;
+        }
+
+        Ok((Some(id), name.to_string()))
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for GmailPimBackend {
+    /// Deletes the label, resolved as listed (`labels.delete`), its messages
+    /// staying under their other labels or in All Mail.
+    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        let id = self.resolve(io, mailbox).await?;
+        let session = self.session(io).await?;
+        let delete =
+            async |http, auth: &_, user: &_| gmail_label_delete(http, auth, user, &id).await;
+        session.run(io, delete).await.map_err(failed)?;
+        Ok(id)
     }
 }
 
