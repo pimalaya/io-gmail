@@ -37,6 +37,8 @@
 //!    requests, and lent a [`GmailSession`](v1::client::GmailSession)
 //!    from command to command. The crate builds no connection and picks
 //!    no TLS provider: the catalogue's net module connects.
+//! 3. **PIM** ([`pim`], `pim` feature, `no_std`): Gmail as a backend of
+//!    io-pim's contract, [`GmailPimBackend`](pim::GmailPimBackend).
 //!
 //! ## Commands
 //!
@@ -211,4 +213,7 @@
 
 extern crate alloc;
 
+#[cfg(feature = "pim")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pim")))]
+pub mod pim;
 pub mod v1;
