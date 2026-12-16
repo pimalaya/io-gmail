@@ -1359,6 +1359,29 @@ mod tests {
         GmailApiError::parse(status, body.to_string().as_bytes())
     }
 
+    /// A session opens on the token as a bearer credential, the owner and
+    /// the ALPN of the account, no request sent, and is kept after.
+    #[test]
+    fn a_session_opens_on_the_bearer_token_and_is_kept() {
+        use secrecy::ExposeSecret;
+
+        let mut gmail = backend();
+        gmail.session = None;
+        gmail.config.user_id = String::from("a@x.org");
+        gmail.config.alpn = vec![String::from("http/1.1")];
+
+        let (session, written) = hand(&[], gmail.session(IO));
+        let session = session.unwrap();
+        assert_eq!("Bearer t", session.http_auth.expose_secret());
+        assert_eq!("a@x.org", session.user_id);
+        assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
+        assert!(written.is_empty());
+
+        gmail.session.as_mut().unwrap().user_id = String::from("kept");
+        let (session, _) = hand(&[], gmail.session(IO));
+        assert_eq!("kept", session.unwrap().user_id);
+    }
+
     /// The window reads epoch milliseconds into UTC, any other value kept
     /// as Gmail wrote it.
     #[test]
