@@ -2,11 +2,11 @@
 //!
 //! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
 //! labels as mailboxes and the envelopes of one, searches them, reads and
-//! sends a message
-//! and adds one to a label, writes the flags of messages as labels,
-//! copies and moves messages between labels and deletes them, over the
-//! session it keeps between calls, its token resolved through io-pim's
-//! secret when the session opens.
+//! sends a message and adds one to a label, writes the flags of messages
+//! as labels, copies and moves messages between labels and deletes them,
+//! reads and changes the auto-reply, over the session it keeps between
+//! calls, its token resolved through io-pim's secret when the session
+//! opens.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -17,7 +17,7 @@ use alloc::{
     vec::Vec,
 };
 
-use chrono::{Days, NaiveDate, NaiveTime};
+use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
@@ -38,6 +38,9 @@ use io_pim::{
         search::{
             PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
             pim_search_unsupported,
+        },
+        vacation::{
+            PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
         },
     },
     secret::PimSecret,
@@ -66,6 +69,10 @@ use crate::v1::{
             list::{GmailMessageListParams, gmail_message_list},
             modify::gmail_message_modify,
             send::gmail_message_send,
+        },
+        settings::{
+            GmailVacationSettings, get_vacation::gmail_vacation_get,
+            update_vacation::gmail_vacation_update,
         },
     },
     send::{GmailApiError, GmailSendError},
@@ -846,6 +853,72 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for GmailPimBac
             count: done.count,
             errors: done.errors,
         })
+    }
+}
+
+impl GmailPimBackend {
+    /// The vacation settings (`settings.getVacation`).
+    async fn vacation<V: NetIo + Yields<ProcessExec>>(
+        &mut self,
+        io: Io<V>,
+    ) -> Result<GmailVacationSettings> {
+        let session = self.session(io).await?;
+        let get = async |http, auth: &_, user: &_| gmail_vacation_get(http, auth, user).await;
+        session.run(io, get).await.map_err(failed)
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for GmailPimBackend {
+    /// The auto-reply, its window read from epoch milliseconds into UTC.
+    async fn vacation_get(&mut self, io: Io<V>) -> Result<PimVacation> {
+        let settings = self.vacation(io).await?;
+        let date = |value: String| {
+            let millis = value.parse().ok().and_then(DateTime::from_timestamp_millis);
+            millis.map(pim_vacation_date).unwrap_or(value)
+        };
+        Ok(PimVacation {
+            enabled: settings.enable_auto_reply,
+            start: settings.start_time.map(date),
+            end: settings.end_time.map(date),
+            subject: settings.response_subject,
+            text: settings.response_body_plain_text,
+            html: settings.response_body_html,
+        })
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec>> PimVacationSet<V> for GmailPimBackend {
+    /// Changes what `patch` names in the settings read first, as
+    /// `settings.updateVacation` replaces them whole, then reads the
+    /// auto-reply again.
+    async fn vacation_set(&mut self, io: Io<V>, patch: PimVacationPatch) -> Result<PimVacation> {
+        let mut settings = self.vacation(io).await?;
+        let millis = |date: DateTime<Utc>| date.timestamp_millis().to_string();
+        if let Some(enabled) = patch.enabled {
+            settings.enable_auto_reply = enabled;
+        }
+        if let Some(start) = patch.start {
+            settings.start_time = start.map(millis);
+        }
+        if let Some(end) = patch.end {
+            settings.end_time = end.map(millis);
+        }
+        if let Some(subject) = patch.subject {
+            settings.response_subject = subject;
+        }
+        if let Some(text) = patch.text {
+            settings.response_body_plain_text = text;
+        }
+        if let Some(html) = patch.html {
+            settings.response_body_html = html;
+        }
+
+        let session = self.session(io).await?;
+        let update = async |http, auth: &_, user: &_| {
+            gmail_vacation_update(http, auth, user, settings).await
+        };
+        session.run(io, update).await.map_err(failed)?;
+        self.vacation_get(io).await
     }
 }
 
