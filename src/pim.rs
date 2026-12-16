@@ -1,7 +1,8 @@
 //! # PIM
 //!
 //! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
-//! labels as mailboxes and the envelopes of one, reads and sends a message
+//! labels as mailboxes and the envelopes of one, searches them, reads and
+//! sends a message
 //! and adds one to a label, writes the flags of messages as labels,
 //! copies and moves messages between labels and deletes them, over the
 //! session it keeps between calls, its token resolved through io-pim's
@@ -16,6 +17,7 @@ use alloc::{
     vec::Vec,
 };
 
+use chrono::{Days, NaiveDate, NaiveTime};
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
@@ -32,6 +34,10 @@ use io_pim::{
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
             PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+        },
+        search::{
+            PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
+            pim_search_unsupported,
         },
     },
     secret::PimSecret,
@@ -488,6 +494,47 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBac
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
         let label = self.resolve(io, mailbox).await?;
+        self.envelopes(io, &label, None, page, size).await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeSearch<V> for GmailPimBackend {
+    /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
+    /// search's filter matches as one `q`, the Gmail search box syntax,
+    /// then sorted in its order, the pages staying in Gmail's newest first.
+    /// A date is sent as Unix seconds bounding its UTC day and compared
+    /// with the internal date, when Gmail received the message.
+    async fn envelope_search(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        search: &PimSearch<'_>,
+        page: u32,
+        size: Option<u32>,
+        _attachment: bool,
+    ) -> Result<PimEnvelopes> {
+        let label = self.resolve(io, mailbox).await?;
+        let q = search.filter.map(gmail_q).transpose()?;
+        let mut listed = self.envelopes(io, &label, q.as_deref(), page, size).await?;
+        if let Some(sort) = search.sort {
+            pim_envelopes_sort(&mut listed.envelopes, Some(sort));
+        }
+        Ok(listed)
+    }
+}
+
+impl GmailPimBackend {
+    /// The envelopes of page `page` of `size` of the messages of `label`
+    /// matching `q`, as [`PimEnvelopeList`] reads them.
+    async fn envelopes<V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        label: &str,
+        q: Option<&str>,
+        page: u32,
+        size: Option<u32>,
+    ) -> Result<PimEnvelopes> {
+        let label = label.to_string();
         let (start, end) = match size {
             Some(size) => {
                 let start = (page.max(1) as usize - 1).saturating_mul(size as usize);
@@ -501,7 +548,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBac
         while ids.len() < wanted {
             let left = u32::try_from(wanted - ids.len()).unwrap_or(LIST_MAX_RESULTS);
             let params = GmailMessageListParams {
-                q: None,
+                q,
                 label_ids: &labels,
                 max_results: Some(left.min(LIST_MAX_RESULTS)),
                 page_token: token.as_deref(),
@@ -975,4 +1022,153 @@ fn failed(err: GmailSendError) -> PimError {
 /// A failure the server gave no reason for, under `backend`.
 fn backend(text: impl ToString) -> PimError {
     PimError::new(PimErrorCode::Backend, text)
+}
+
+/// The `q` of a search filter, the Gmail search box syntax.
+fn gmail_q(filter: &PimSearchFilter) -> Result<String> {
+    q(filter, false)
+}
+
+/// The `q` of `filter` or of its negation, expanded through De Morgan so
+/// a `-` only prefixes a leaf. A prefix, a pattern holding no word, and a
+/// flag with no operator are refused.
+fn q(filter: &PimSearchFilter, negated: bool) -> Result<String> {
+    use PimSearchFilter as Q;
+
+    let not = if negated { "-" } else { "" };
+    let q = match filter {
+        Q::And(left, right) if negated => any_of(&q(left, true)?, &q(right, true)?),
+        Q::And(left, right) => format!("{} {}", q(left, false)?, q(right, false)?),
+        Q::Or(left, right) if negated => format!("{} {}", q(left, true)?, q(right, true)?),
+        Q::Or(left, right) => any_of(&q(left, false)?, &q(right, false)?),
+        Q::Not(inner) => q(inner, !negated)?,
+        Q::Date(date) => {
+            let (since, end) = (since_q(*date), day_start(next_day(*date)));
+            match negated {
+                true => format!("{{-after:{since} -before:{end}}}"),
+                false => format!("after:{since} before:{end}"),
+            }
+        }
+        Q::AfterDate(date) => format!("{not}after:{}", since_q(next_day(*date))),
+        Q::BeforeDate(date) => format!("{not}before:{}", day_start(*date)),
+        Q::AfterInstant(instant) => format!("{not}after:{}", instant.timestamp()),
+        Q::BeforeInstant(instant) => format!("{not}before:{}", instant.timestamp()),
+        Q::From(pattern) => format!("{not}from:{}", text_q(filter, pattern)?),
+        Q::To(pattern) => format!("{not}to:{}", text_q(filter, pattern)?),
+        Q::Cc(pattern) => format!("{not}cc:{}", text_q(filter, pattern)?),
+        Q::Bcc(pattern) => format!("{not}bcc:{}", text_q(filter, pattern)?),
+        Q::Address(pattern) => {
+            let value = text_q(filter, pattern)?;
+            match negated {
+                true => format!("-from:{value} -to:{value} -cc:{value} -bcc:{value}"),
+                false => format!("{{from:{value} to:{value} cc:{value} bcc:{value}}}"),
+            }
+        }
+        Q::Subject(pattern) => format!("{not}subject:{}", text_q(filter, pattern)?),
+        Q::Body(pattern) | Q::Text(pattern) => format!("{not}{}", text_q(filter, pattern)?),
+        Q::Flag(flag) => format!("{not}{}", flag_q(filter, flag)?),
+        Q::Attachment => format!("{not}has:attachment"),
+        Q::MessageId(id) => format!("{not}rfc822msgid:{}", value_q(filter, id)?),
+    };
+    Ok(q)
+}
+
+/// The brace group matching `left` or `right`, a side of several terms
+/// in parentheses, Gmail reading each term inside braces as an
+/// alternative.
+fn any_of(left: &str, right: &str) -> String {
+    format!("{{{} {}}}", group(left), group(right))
+}
+
+/// `q` in parentheses when it is a conjunction, a blank outside any
+/// quote, brace or parenthesis separating two of its terms.
+fn group(q: &str) -> String {
+    let mut depth = 0usize;
+    let mut quoted = false;
+
+    let conjunction = q.chars().any(|c| {
+        match c {
+            '"' => quoted = !quoted,
+            '{' | '(' if !quoted => depth += 1,
+            '}' | ')' if !quoted => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() => return !quoted && depth == 0,
+            _ => (),
+        }
+        false
+    });
+
+    match conjunction {
+        true => format!("({q})"),
+        false => q.to_string(),
+    }
+}
+
+/// The text of `clause` as a `q` value, a phrase quoted; a prefix refused,
+/// Gmail matching whole words with no wildcard.
+fn text_q(clause: &PimSearchFilter, text: &PimSearchText) -> Result<String> {
+    if text.prefix {
+        let reason = "Gmail search matches whole words and has no prefix search";
+        return Err(pim_search_unsupported(clause, reason));
+    }
+
+    value_q(clause, &text.text)
+}
+
+/// The pattern of `clause` as a `q` value matching it literally, refused
+/// when left with no word. Gmail reads `OR`, `AND`, braces and
+/// parentheses even quoted, with no escape: those marks become blanks, a
+/// bare `OR` or `AND` is lowercased, and the rest is quoted so no `-` or
+/// `:` is an operator.
+fn value_q(clause: &PimSearchFilter, pattern: &str) -> Result<String> {
+    let words = pattern
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '{' | '}' | '(' | ')'))
+        .filter(|word| !word.is_empty());
+    let words = Vec::from_iter(words.map(|word| match word {
+        "OR" | "AND" => word.to_lowercase(),
+        word => word.to_string(),
+    }));
+
+    if words.is_empty() {
+        let reason = "Gmail search matches words, and it holds none";
+        return Err(pim_search_unsupported(clause, reason));
+    }
+
+    let bare = |c: char| c.is_alphanumeric() || matches!(c, '@' | '.' | '_' | '+');
+    match words.as_slice() {
+        [word] if word.chars().all(bare) => Ok(word.clone()),
+        words => Ok(format!("\"{}\"", words.join(" "))),
+    }
+}
+
+/// The first second of `day` in UTC, as Unix seconds: Gmail reads a bare
+/// `yyyy/mm/dd` as midnight PST but seconds as an exact instant.
+fn day_start(day: NaiveDate) -> i64 {
+    day.and_time(NaiveTime::MIN).and_utc().timestamp()
+}
+
+/// The `after:` value keeping the mail from the start of `day` on, one
+/// second before, whether Gmail compares `after:` strictly or not.
+fn since_q(day: NaiveDate) -> i64 {
+    day_start(day) - 1
+}
+
+/// The day after `day`.
+fn next_day(day: NaiveDate) -> NaiveDate {
+    day + Days::new(1)
+}
+
+/// The operator of a flag, as the system labels pair them; `\Answered`
+/// and the keywords refused.
+fn flag_q(clause: &PimSearchFilter, flag: &PimFlag) -> Result<&'static str> {
+    match flag.iana {
+        Some(PimFlagIana::Seen) => Ok("is:read"),
+        Some(PimFlagIana::Flagged) => Ok("is:starred"),
+        Some(PimFlagIana::Draft) => Ok("is:draft"),
+        Some(PimFlagIana::Important) => Ok("is:important"),
+        Some(PimFlagIana::Junk) => Ok("in:spam"),
+        _ => {
+            let reason = "Gmail search offers no operator for this flag";
+            Err(pim_search_unsupported(clause, reason))
+        }
+    }
 }
