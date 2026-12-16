@@ -2,9 +2,10 @@
 //!
 //! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
 //! labels as mailboxes and the envelopes of one, sends a message and adds
-//! one to a label, writes the flags of messages as labels, over the
-//! session it keeps between calls, its token resolved through io-pim's
-//! secret when the session opens.
+//! one to a label, writes the flags of messages as labels, copies and moves
+//! messages between labels and deletes them, over the session it keeps
+//! between calls, its token resolved through io-pim's secret when the
+//! session opens.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -28,7 +29,10 @@ use io_pim::{
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_level,
             pim_mailbox_resolve,
         },
-        message::{PimMessageAdd, PimSubmit, pim_message_missing},
+        message::{
+            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+        },
     },
     secret::PimSecret,
 };
@@ -263,6 +267,72 @@ impl GmailPimBackend {
             done.push(answer.unwrap_or(Err(GmailBatchResponseError::Missing)));
         }
         Ok(done)
+    }
+
+    /// The ids of `ids` whose message carries `label`, as a batched
+    /// `messages.get` tells, Gmail ids naming messages account-wide; each
+    /// other one, or one Gmail could not answer, an item error.
+    async fn labelled<'a, V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        label: &str,
+        ids: &[&'a str],
+    ) -> Result<(Vec<&'a str>, Vec<(Option<String>, PimError)>)> {
+        let answers = self.messages(io, ids, GmailMessageFormat::Minimal).await?;
+        let (mut found, mut errors) = (Vec::new(), Vec::new());
+
+        for (id, answer) in ids.iter().zip(answers) {
+            match answer {
+                Ok(message) if message.label_ids.iter().any(|held| held == label) => {
+                    found.push(*id)
+                }
+                Err(err) if !err.api().is_some_and(unknown) => {
+                    errors.push((Some(id.to_string()), unanswered(err)))
+                }
+                _ => errors.push(pim_message_missing(id)),
+            }
+        }
+
+        Ok((found, errors))
+    }
+
+    /// Adds `add` and removes `remove` on each message of `ids` by a
+    /// batched `messages.modify`, as [`Self::write`] counts it.
+    async fn modify<V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        (ids, errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
+        add: &[String],
+        remove: &[String],
+    ) -> Result<PimMessagesDone> {
+        let session = self.session(io).await?;
+        let requests = ids.iter().enumerate().map(|(index, id)| {
+            GmailBatchRequest::message_modify(index, &session.user_id, id, add, remove)
+        });
+        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
+        let requests = requests.map_err(failed)?;
+        self.write(io, (ids, errors), &requests).await
+    }
+
+    /// Sends `requests`, one write per message of `ids`, batched: how many
+    /// Gmail wrote, each other one an item error after `errors`.
+    async fn write<V: NetIo + Yields<ProcessExec> + TimeIo>(
+        &mut self,
+        io: Io<V>,
+        (ids, mut errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
+        requests: &[GmailBatchRequest],
+    ) -> Result<PimMessagesDone> {
+        let answers = self.batch::<_, IgnoredAny>(io, requests).await?;
+        let mut count = 0;
+
+        for (id, answer) in ids.iter().zip(answers) {
+            match answer {
+                Ok(_) => count += 1,
+                Err(err) => errors.push((Some(id.to_string()), unanswered(err))),
+            }
+        }
+
+        Ok(PimMessagesDone { count, errors })
     }
 }
 
@@ -581,18 +651,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for GmailPimBacken
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
         let label = self.resolve(io, mailbox).await?;
-        let answers = self.messages(io, ids, GmailMessageFormat::Minimal).await?;
-        let (mut found, mut errors) = (Vec::new(), Vec::new());
-
-        for (id, answer) in ids.iter().zip(answers) {
-            match answer {
-                Ok(message) if message.label_ids.contains(&label) => found.push(*id),
-                Err(err) if !err.api().is_some_and(unknown) => {
-                    errors.push((Some(id.to_string()), unanswered(err)))
-                }
-                _ => errors.push(pim_message_missing(id)),
-            }
-        }
+        let (found, errors) = self.labelled(io, &label, ids).await?;
 
         let (add, remove) = labels(flags, op);
         if add.is_empty() && remove.is_empty() {
@@ -600,23 +659,90 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for GmailPimBacken
             return Ok(PimFlagged { count, errors });
         }
 
-        let session = self.session(io).await?;
-        let requests = found.iter().enumerate().map(|(index, id)| {
-            GmailBatchRequest::message_modify(index, &session.user_id, id, &add, &remove)
-        });
-        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
-        let requests = requests.map_err(failed)?;
-        let answers = self.batch::<_, IgnoredAny>(io, &requests).await?;
-        let mut count = 0;
+        let done = self.modify(io, (found, errors), &add, &remove).await?;
+        let (count, errors) = (done.count, done.errors);
+        Ok(PimFlagged { count, errors })
+    }
+}
 
-        for (id, answer) in found.iter().zip(answers) {
-            match answer {
-                Ok(_) => count += 1,
-                Err(err) => errors.push((Some(id.to_string()), unanswered(err))),
-            }
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for GmailPimBackend {
+    /// Adds the label `to` on the messages of `ids` carrying the label
+    /// `from`, both resolved as listed, Gmail labelling a message rather
+    /// than copying it.
+    async fn message_copy(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let found = self.labelled(io, &from, ids).await?;
+        self.modify(io, found, &[to], &[]).await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for GmailPimBackend {
+    /// Swaps the label `from` for `to` on the messages of `ids` carrying
+    /// it, both resolved as listed; a move onto the same label changes
+    /// nothing.
+    async fn message_move(
+        &mut self,
+        io: Io<V>,
+        from: &str,
+        to: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDone> {
+        let from = self.resolve(io, from).await?;
+        let to = self.resolve(io, to).await?;
+        let (found, errors) = self.labelled(io, &from, ids).await?;
+        if from == to {
+            let count = found.len();
+            return Ok(PimMessagesDone { count, errors });
         }
 
-        Ok(PimFlagged { count, errors })
+        self.modify(io, (found, errors), &[to], &[from]).await
+    }
+}
+
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for GmailPimBackend {
+    /// The `TRASH` label, when listed.
+    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
+        let labels = self.labels(io).await?.into_iter();
+        let mut trash = labels.filter(|label| role(&label.id) == Some(PimMailboxRole::Trash));
+        Ok(trash.next().map(|label| label.id))
+    }
+
+    /// The label resolved as listed.
+    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
+        self.resolve(io, mailbox).await
+    }
+
+    /// Deletes for good (batched `messages.delete`) the messages of `ids`
+    /// carrying the label.
+    async fn message_expunge(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+    ) -> Result<PimMessagesDeleted> {
+        let found = self.labelled(io, mailbox, ids).await?;
+        let session = self.session(io).await?;
+        let requests = found
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, id)| GmailBatchRequest::message_delete(index, &session.user_id, id));
+        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
+        let requests = requests.map_err(failed)?;
+        let done = self.write(io, found, &requests).await?;
+
+        Ok(PimMessagesDeleted {
+            deletion: PimDeletion::Removed,
+            count: done.count,
+            errors: done.errors,
+        })
     }
 }
 
