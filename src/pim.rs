@@ -1,11 +1,11 @@
 //! # PIM
 //!
 //! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
-//! labels as mailboxes and the envelopes of one, sends a message and adds
-//! one to a label, writes the flags of messages as labels, copies and moves
-//! messages between labels and deletes them, over the session it keeps
-//! between calls, its token resolved through io-pim's secret when the
-//! session opens.
+//! labels as mailboxes and the envelopes of one, reads and sends a message
+//! and adds one to a label, writes the flags of messages as labels,
+//! copies and moves messages between labels and deletes them, over the
+//! session it keeps between calls, its token resolved through io-pim's
+//! secret when the session opens.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -30,8 +30,8 @@ use io_pim::{
             pim_mailbox_resolve,
         },
         message::{
-            PimDeletion, PimMessageAdd, PimMessageCopy, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
+            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
         },
     },
     secret::PimSecret,
@@ -54,7 +54,8 @@ use crate::v1::{
             get::gmail_label_get, list::gmail_label_list, patch::gmail_label_patch,
         },
         messages::{
-            GmailInternalDateSource, GmailMessage, GmailMessageFormat, encode_raw,
+            GmailInternalDateSource, GmailMessage, GmailMessageFormat, decode_raw, encode_raw,
+            get::gmail_message_get,
             insert::gmail_message_insert,
             list::{GmailMessageListParams, gmail_message_list},
             modify::gmail_message_modify,
@@ -548,6 +549,61 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBac
     }
 }
 
+impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for GmailPimBackend {
+    /// The message in its raw form (`messages.get`), which must carry the
+    /// label, by id else resolved as listed, Gmail ids naming messages
+    /// account-wide; its flags from its system labels. With `seen`, its
+    /// `UNREAD` label removed (`messages.modify`).
+    async fn message_get(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        id: &str,
+        seen: bool,
+    ) -> Result<PimMessage> {
+        let session = self.session(io).await?;
+        let format = GmailMessageFormat::Raw;
+        let get = async |http, auth: &_, user: &_| {
+            gmail_message_get(http, auth, user, id, format, &[]).await
+        };
+        let message = match session.run(io, get).await {
+            Ok(message) => message,
+            Err(err) if err.api().is_some_and(unknown) => {
+                let text = format!("Message `{id}` not found");
+                let code = PimErrorCode::MessageNotFound;
+                return Err(PimError::wrapped(code, text, &err as &dyn Error));
+            }
+            Err(err) => return Err(failed(err)),
+        };
+
+        let held = |label: &str| message.label_ids.iter().any(|held| held == label);
+        if !held(mailbox) && !held(&self.resolve(io, mailbox).await?) {
+            let text = format!("Message `{id}` not found in `{mailbox}`");
+            return Err(PimError::new(PimErrorCode::MessageNotFound, text));
+        }
+
+        let raw = message.raw.as_deref();
+        let raw = raw.ok_or_else(|| backend("Gmail message has no raw payload"))?;
+        let raw = decode_raw(raw);
+        let raw =
+            raw.map_err(|err| backend(format!("Gmail raw message could not be decoded: {err}")))?;
+        let mut flags = flags(&message.label_ids);
+
+        if seen {
+            let session = self.session(io).await?;
+            let remove = [UNREAD.to_string()];
+            let modify = async |http, auth: &_, user: &_| {
+                gmail_message_modify(http, auth, user, id, &[], &remove).await
+            };
+            session.run(io, modify).await.map_err(failed)?;
+            flags.push(PimFlag::from_iana(PimFlagIana::Seen));
+        }
+
+        let flags = pim_flags(flags);
+        Ok(PimMessage { raw, flags })
+    }
+}
+
 impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for GmailPimBackend {
     /// Sends the message (`messages.send`) in the thread it answers,
     /// Gmail filing it under `SENT`; its id kept for the copy.
@@ -772,10 +828,9 @@ fn role(id: &str) -> Option<PimMailboxRole> {
     }
 }
 
-/// The envelope of a metadata message: its headers as Gmail gives them,
-/// its flags from its system labels.
-fn envelope(message: GmailMessage) -> PimEnvelope {
-    let has = |label: &str| message.label_ids.iter().any(|id| id == label);
+/// The flags of a message's system labels.
+fn flags(labels: &[String]) -> Vec<PimFlag> {
+    let has = |label: &str| labels.iter().any(|id| id == label);
     let marks = [
         (!has(UNREAD), PimFlagIana::Seen),
         (has(STARRED), PimFlagIana::Flagged),
@@ -784,8 +839,13 @@ fn envelope(message: GmailMessage) -> PimEnvelope {
         (has(SPAM), PimFlagIana::Junk),
     ];
     let flags = marks.into_iter().filter(|mark| mark.0);
-    let flags = pim_flags(flags.map(|mark| PimFlag::from_iana(mark.1)));
+    pim_flags(flags.map(|mark| PimFlag::from_iana(mark.1)))
+}
 
+/// The envelope of a metadata message: its headers as Gmail gives them,
+/// its flags from its system labels.
+fn envelope(message: GmailMessage) -> PimEnvelope {
+    let flags = flags(&message.label_ids);
     let header = |name| message.payload.as_ref().and_then(|p| p.header(name));
     let addresses = |name| {
         let list = parse_addresses(header(name).unwrap_or_default().as_bytes());
