@@ -2,8 +2,9 @@
 //!
 //! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
 //! labels as mailboxes and the envelopes of one, sends a message and adds
-//! one to a label, over the session it keeps between calls, its token
-//! resolved through io-pim's secret when the session opens.
+//! one to a label, writes the flags of messages as labels, over the
+//! session it keeps between calls, its token resolved through io-pim's
+//! secret when the session opens.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -17,17 +18,17 @@ use alloc::{
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
-    error::{PimError, PimErrorCode, Result},
+    error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
-        flag::{PimFlag, PimFlagIana, pim_flags},
+        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_level,
             pim_mailbox_resolve,
         },
-        message::{PimMessageAdd, PimSubmit},
+        message::{PimMessageAdd, PimSubmit, pim_message_missing},
     },
     secret::PimSecret,
 };
@@ -38,6 +39,7 @@ use mime::{
     tree::{cst::MimeCst, field::address::parse_addresses, parse::MimeParseOptions},
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::v1::{
     batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch},
@@ -191,24 +193,34 @@ impl GmailPimBackend {
         Ok(None)
     }
 
-    /// The metadata of `ids` by batched `messages.get`, one answer per id
-    /// in order, at most [`BATCH_SIZE`] calls a batch; a throttled or 5xx
-    /// call is sent again after the round's longest `Retry-After`, up to
-    /// [`BATCH_RETRIES`] times, a call left unanswered `Missing`.
+    /// The messages of `ids` in `format` by batched `messages.get`, one
+    /// answer per id in order.
     async fn messages<V: NetIo + Yields<ProcessExec> + TimeIo>(
         &mut self,
         io: Io<V>,
-        ids: &[String],
+        ids: &[impl AsRef<str>],
+        format: GmailMessageFormat,
     ) -> Result<Vec<core::result::Result<GmailMessage, GmailBatchResponseError>>> {
         let session = self.session(io).await?;
-        let format = GmailMessageFormat::Metadata;
         let requests = ids.iter().enumerate().map(|(index, id)| {
-            GmailBatchRequest::message_get(index, &session.user_id, id, format, &[])
+            GmailBatchRequest::message_get(index, &session.user_id, id.as_ref(), format, &[])
         });
         let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
-        let requests = requests.map_err(failed)?;
-        let mut answers = Vec::from_iter(ids.iter().map(|_| None));
-        let mut pending = Vec::from_iter(0..ids.len());
+        self.batch(io, &requests.map_err(failed)?).await
+    }
+
+    /// The answers to `requests`, one per request in order, at most
+    /// [`BATCH_SIZE`] calls a batch; a throttled call, or a `GET` answered
+    /// 5xx, is sent again after the round's longest `Retry-After`, up to
+    /// [`BATCH_RETRIES`] times, a call left unanswered `Missing`.
+    async fn batch<V: NetIo + Yields<ProcessExec> + TimeIo, T: DeserializeOwned>(
+        &mut self,
+        io: Io<V>,
+        requests: &[GmailBatchRequest],
+    ) -> Result<Vec<core::result::Result<T, GmailBatchResponseError>>> {
+        let session = self.session(io).await?;
+        let mut answers = Vec::from_iter(requests.iter().map(|_| None));
+        let mut pending = Vec::from_iter(0..requests.len());
 
         for attempt in 0..=BATCH_RETRIES {
             let (mut retry, mut wait) = (Vec::new(), Duration::ZERO);
@@ -222,8 +234,10 @@ impl GmailPimBackend {
                     let Some(index) = response.id.parse().ok().filter(|i| chunk.contains(i)) else {
                         continue;
                     };
+                    let safe = requests[index].method == "GET";
                     let worth = |api: &GmailApiError| {
-                        api.is_rate_limited() || matches!(api.status, 500 | 502 | 503 | 504)
+                        api.is_rate_limited()
+                            || (safe && matches!(api.status, 500 | 502 | 503 | 504))
                     };
 
                     match response.result {
@@ -442,7 +456,9 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBac
         let more = ids.len() > end;
         ids.truncate(end);
         let ids = ids.split_off(start.min(ids.len()));
-        let answers = self.messages(io, &ids).await?;
+        let answers = self
+            .messages(io, &ids, GmailMessageFormat::Metadata)
+            .await?;
         let (mut envelopes, mut errors) = (Vec::new(), Vec::new());
 
         for (id, answer) in ids.into_iter().zip(answers) {
@@ -550,6 +566,60 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for GmailPimBackend {
     }
 }
 
+impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for GmailPimBackend {
+    /// Adds and removes the [`labels`] of `flags` on the messages of `ids`
+    /// carrying the label, resolved as listed, as a batched `messages.get`
+    /// tells, Gmail ids naming messages account-wide; then a batched
+    /// `messages.modify`, none when no label changes. A message Gmail
+    /// could not answer is an item error.
+    async fn flag_write(
+        &mut self,
+        io: Io<V>,
+        mailbox: &str,
+        ids: &[&str],
+        flags: &[PimFlag],
+        op: PimFlagOp,
+    ) -> Result<PimFlagged> {
+        let label = self.resolve(io, mailbox).await?;
+        let answers = self.messages(io, ids, GmailMessageFormat::Minimal).await?;
+        let (mut found, mut errors) = (Vec::new(), Vec::new());
+
+        for (id, answer) in ids.iter().zip(answers) {
+            match answer {
+                Ok(message) if message.label_ids.contains(&label) => found.push(*id),
+                Err(err) if !err.api().is_some_and(unknown) => {
+                    errors.push((Some(id.to_string()), unanswered(err)))
+                }
+                _ => errors.push(pim_message_missing(id)),
+            }
+        }
+
+        let (add, remove) = labels(flags, op);
+        if add.is_empty() && remove.is_empty() {
+            let count = found.len();
+            return Ok(PimFlagged { count, errors });
+        }
+
+        let session = self.session(io).await?;
+        let requests = found.iter().enumerate().map(|(index, id)| {
+            GmailBatchRequest::message_modify(index, &session.user_id, id, &add, &remove)
+        });
+        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
+        let requests = requests.map_err(failed)?;
+        let answers = self.batch::<_, IgnoredAny>(io, &requests).await?;
+        let mut count = 0;
+
+        for (id, answer) in found.iter().zip(answers) {
+            match answer {
+                Ok(_) => count += 1,
+                Err(err) => errors.push((Some(id.to_string()), unanswered(err))),
+            }
+        }
+
+        Ok(PimFlagged { count, errors })
+    }
+}
+
 /// The mailbox of a label.
 fn mailbox(label: GmailLabel) -> PimMailbox {
     PimMailbox {
@@ -615,16 +685,66 @@ fn envelope(message: GmailMessage) -> PimEnvelope {
     }
 }
 
-/// The item error of a message a batched `messages.get` failed on:
-/// Gmail's refusal, coded as [`failed`] codes it, its status and reasons
-/// as sources; an answer that does not parse; no answer at all.
+/// The labels to add and to remove for a flag write: `\Seen` the absence
+/// of `UNREAD`, `\Flagged` `STARRED`, `$Important` `IMPORTANT`, `\Draft`
+/// `DRAFT`, `$Junk` `SPAM`, a custom keyword the label of its id, other
+/// keywords dropped. A set names each of `UNREAD`, `STARRED`, `IMPORTANT`
+/// and `SPAM`, adds the custom ones and drops `DRAFT`, which Gmail
+/// refuses from a client.
+fn labels(flags: &[PimFlag], op: PimFlagOp) -> (Vec<String>, Vec<String>) {
+    let (mut add, mut remove) = (Vec::new(), Vec::new());
+    let system = [
+        (PimFlagIana::Seen, UNREAD, true),
+        (PimFlagIana::Flagged, STARRED, false),
+        (PimFlagIana::Important, IMPORTANT, false),
+        (PimFlagIana::Junk, SPAM, false),
+    ];
+
+    if op == PimFlagOp::Set {
+        for (iana, label, inverted) in system {
+            let wanted = flags.iter().any(|flag| flag.iana == Some(iana));
+            if wanted ^ inverted {
+                &mut add
+            } else {
+                &mut remove
+            }
+            .push(label.to_string());
+        }
+        let custom = flags.iter().filter(|flag| flag.iana.is_none());
+        add.extend(custom.map(|flag| flag.raw.clone()));
+        return (add, remove);
+    }
+
+    for flag in flags {
+        let found = system.iter().find(|(iana, ..)| flag.iana == Some(*iana));
+        let (label, inverted) = match (flag.iana, found) {
+            (_, Some((_, label, inverted))) => (*label, *inverted),
+            (Some(PimFlagIana::Draft), None) => (DRAFT, false),
+            (Some(_), None) => continue,
+            (None, None) => (flag.raw.as_str(), false),
+        };
+        let removed = inverted ^ (op == PimFlagOp::Remove);
+        if removed { &mut remove } else { &mut add }.push(label.to_string());
+    }
+    (add, remove)
+}
+
+/// The item error of a message a batched call failed on: Gmail's
+/// refusal, coded as [`failed`] codes it, else not found for an unknown
+/// id, its status and reasons as sources; an answer that does not parse;
+/// no answer at all.
 fn unanswered(err: GmailBatchResponseError) -> PimError {
     match err {
         GmailBatchResponseError::Api(api) => PimError {
-            code: refusal(&api).unwrap_or(PimErrorCode::Backend),
-            text: format!("Gmail refused the message: {}", sanitize(&api.message)),
+            code: refusal(&api)
+                .or_else(|| unknown(&api).then_some(PimErrorCode::MessageNotFound))
+                .unwrap_or(PimErrorCode::Backend),
+            text: format!(
+                "Gmail refused the message: {}",
+                pim_text_sanitize(&api.message)
+            ),
             sources: iter::once(format!("HTTP {}", api.status))
-                .chain(api.reasons.iter().map(|reason| sanitize(reason)))
+                .chain(api.reasons.iter().map(|reason| pim_text_sanitize(reason)))
                 .collect(),
         },
         GmailBatchResponseError::ParseResponse(_) => {
@@ -653,22 +773,17 @@ fn refusal(err: &GmailApiError) -> Option<PimErrorCode> {
     }
 }
 
+/// Whether Gmail knows no message of the id it refused: 404, or 400
+/// `Invalid id value`.
+fn unknown(err: &GmailApiError) -> bool {
+    err.status == 404 || (err.status == 400 && err.message == "Invalid id value")
+}
+
 /// A request that failed, coded by Gmail's refusal, else `backend`, its
 /// causes kept.
 fn failed(err: GmailSendError) -> PimError {
     let code = err.api().and_then(refusal);
     PimError::caused(code.unwrap_or(PimErrorCode::Backend), &err as &dyn Error)
-}
-
-/// Text from Gmail with its control and bidi characters replaced by
-/// U+FFFD.
-fn sanitize(text: &str) -> String {
-    let bidi = |c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let safe = text.chars().map(|c| match c.is_control() || bidi(c) {
-        true => char::REPLACEMENT_CHARACTER,
-        false => c,
-    });
-    safe.collect()
 }
 
 /// A failure the server gave no reason for, under `backend`.
