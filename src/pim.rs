@@ -5,8 +5,7 @@
 //! sends a message and adds one to a label, writes the flags of messages
 //! as labels, copies and moves messages between labels and deletes them,
 //! reads and changes the auto-reply, over the session it keeps between
-//! calls, its token resolved through io-pim's secret when the session
-//! opens.
+//! calls, its token asked of the host when the session opens.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -43,9 +42,8 @@ use io_pim::{
             PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
         },
     },
-    secret::PimSecret,
+    secret::{PimSecretGet, PimSecretKey},
 };
-use io_process::ProcessExec;
 use io_time::{TimeAsk, TimeIo};
 use mime::{
     header::marker::IN_REPLY_TO,
@@ -104,8 +102,8 @@ const LIST_MAX_RESULTS: u32 = 500;
 /// The Gmail account: the OAuth 2.0 token, the owner of the mailbox and
 /// the protocols an `https` connection offers through ALPN.
 pub struct GmailPimConfig {
-    /// The bearer token.
-    pub token: PimSecret,
+    /// The key of the bearer token.
+    pub token: PimSecretKey,
     /// The owner of the mailbox, `me` or an address.
     pub user_id: String,
     /// The protocols an `https` connection offers through ALPN.
@@ -125,8 +123,9 @@ pub struct GmailPimBackend {
 }
 
 impl GmailPimBackend {
-    /// The kept session, else one built on the token, no request sent.
-    pub async fn session<V: Yields<ProcessExec>>(
+    /// The kept session, else one built on the token asked of the host, no
+    /// request sent. A refused token stays with the host.
+    pub async fn session<V: Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
     ) -> Result<&mut GmailSession> {
@@ -134,7 +133,8 @@ impl GmailPimBackend {
             return Ok(self.session.insert(kept));
         }
 
-        let token = self.config.token.get(io).await?;
+        let token = io.r#yield::<PimSecretGet, _, _>(self.config.token, |token| token);
+        let token = token.await?;
         let auth = format!("Bearer {}", token.expose_secret());
         let mut session = GmailSession::new(SecretString::from(auth));
         session.user_id = self.config.user_id.clone();
@@ -143,7 +143,7 @@ impl GmailPimBackend {
     }
 
     /// Every label (`labels.list`), in Gmail's order.
-    async fn labels<V: NetIo + Yields<ProcessExec>>(
+    async fn labels<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
     ) -> Result<Vec<GmailLabel>> {
@@ -155,7 +155,7 @@ impl GmailPimBackend {
     /// The id of the label `mailbox` names by id, else by name, else by
     /// role; several names or roles are refused, and none is
     /// `mailbox-not-found`.
-    async fn resolve<V: NetIo + Yields<ProcessExec>>(
+    async fn resolve<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         mailbox: &str,
@@ -172,7 +172,7 @@ impl GmailPimBackend {
     /// The thread of the first `In-Reply-To:` parent of `message` the
     /// account holds, found by `rfc822msgid:`: Gmail threads a message by
     /// its `threadId` alone. A parent a query cannot carry is skipped.
-    async fn thread<V: NetIo + Yields<ProcessExec>>(
+    async fn thread<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
         message: &[u8],
@@ -213,7 +213,7 @@ impl GmailPimBackend {
 
     /// The messages of `ids` in `format` by batched `messages.get`, one
     /// answer per id in order.
-    async fn messages<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn messages<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         ids: &[impl AsRef<str>],
@@ -231,7 +231,7 @@ impl GmailPimBackend {
     /// [`BATCH_SIZE`] calls a batch; a throttled call, or a `GET` answered
     /// 5xx, is sent again after the round's longest `Retry-After`, up to
     /// [`BATCH_RETRIES`] times, a call left unanswered `Missing`.
-    async fn batch<V: NetIo + Yields<ProcessExec> + TimeIo, T: DeserializeOwned>(
+    async fn batch<V: NetIo + Yields<PimSecretGet> + TimeIo, T: DeserializeOwned>(
         &mut self,
         io: Io<V>,
         requests: &[GmailBatchRequest],
@@ -286,7 +286,7 @@ impl GmailPimBackend {
     /// The ids of `ids` whose message carries `label`, as a batched
     /// `messages.get` tells, Gmail ids naming messages account-wide; each
     /// other one, or one Gmail could not answer, an item error.
-    async fn labelled<'a, V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn labelled<'a, V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         label: &str,
@@ -312,7 +312,7 @@ impl GmailPimBackend {
 
     /// Adds `add` and removes `remove` on each message of `ids` by a
     /// batched `messages.modify`, as [`Self::write`] counts it.
-    async fn modify<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn modify<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         (ids, errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
@@ -330,7 +330,7 @@ impl GmailPimBackend {
 
     /// Sends `requests`, one write per message of `ids`, batched: how many
     /// Gmail wrote, each other one an item error after `errors`.
-    async fn write<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn write<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         (ids, mut errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
@@ -350,7 +350,7 @@ impl GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxList<V> for GmailPimBackend {
     /// Every label, in Gmail's order, a system label carrying its role;
     /// with `counts`, each counted by its own `labels.get`, a refused one
     /// listed without counts beside its item error.
@@ -383,7 +383,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxList<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxCreate<V> for GmailPimBackend {
     /// Creates the label `name` at the top, or under `parent`, resolved as
     /// listed, as `<parent>/<name>`, Gmail nesting labels by name; a name a
     /// label holds already (HTTP 409) is `mailbox-duplicate`.
@@ -427,7 +427,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxCreate<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxRename<V> for GmailPimBackend {
     /// Renames the last level of the label, resolved as listed, to `name`
     /// (`labels.patch`, its colour and visibility kept), and each of its
     /// sublabels too, Gmail nesting labels by name alone; its id kept.
@@ -472,7 +472,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxRename<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMailboxDelete<V> for GmailPimBackend {
     /// Deletes the label, resolved as listed (`labels.delete`), its messages
     /// staying under their other labels or in All Mail.
     async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
@@ -485,7 +485,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMailboxDelete<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeList<V> for GmailPimBackend {
     /// The ids of the page in the label, resolved as listed, read one past
     /// it (Gmail gives a next page token after an exactly full last page
     /// too), then their metadata batched. A message deleted since is left
@@ -505,7 +505,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeList<V> for GmailPimBac
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeSearch<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeSearch<V> for GmailPimBackend {
     /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
     /// search's filter matches as one `q`, the Gmail search box syntax,
     /// then sorted in its order, the pages staying in Gmail's newest first.
@@ -533,7 +533,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimEnvelopeSearch<V> for GmailPimB
 impl GmailPimBackend {
     /// The envelopes of page `page` of `size` of the messages of `label`
     /// matching `q`, as [`PimEnvelopeList`] reads them.
-    async fn envelopes<V: NetIo + Yields<ProcessExec> + TimeIo>(
+    async fn envelopes<V: NetIo + Yields<PimSecretGet> + TimeIo>(
         &mut self,
         io: Io<V>,
         label: &str,
@@ -603,7 +603,7 @@ impl GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for GmailPimBackend {
     /// The message in its raw form (`messages.get`), which must carry the
     /// label, by id else resolved as listed, Gmail ids naming messages
     /// account-wide; its flags from its system labels. With `seen`, its
@@ -658,7 +658,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageGet<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimSubmit<V> for GmailPimBackend {
     /// Sends the message (`messages.send`) in the thread it answers,
     /// Gmail filing it under `SENT`; its id kept for the copy.
     async fn submit(&mut self, io: Io<V>, message: &[u8]) -> Result<()> {
@@ -676,7 +676,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimSubmit<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimMessageAdd<V> for GmailPimBackend {
     /// The message sent last, added again, takes the label, resolved as
     /// listed, and `flags` in place of a second copy. Any other is inserted
     /// (`messages.insert`) under the label and the labels of `flags`, dated
@@ -746,7 +746,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimMessageAdd<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimFlagWrite<V> for GmailPimBackend {
     /// Adds and removes the [`labels`] of `flags` on the messages of `ids`
     /// carrying the label, resolved as listed, as a batched `messages.get`
     /// tells, Gmail ids naming messages account-wide; then a batched
@@ -775,7 +775,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimFlagWrite<V> for GmailPimBacken
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageCopy<V> for GmailPimBackend {
     /// Adds the label `to` on the messages of `ids` carrying the label
     /// `from`, both resolved as listed, Gmail labelling a message rather
     /// than copying it.
@@ -793,7 +793,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageCopy<V> for GmailPimBack
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageMove<V> for GmailPimBackend {
     /// Swaps the label `from` for `to` on the messages of `ids` carrying
     /// it, both resolved as listed; a move onto the same label changes
     /// nothing.
@@ -816,7 +816,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageMove<V> for GmailPimBack
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageTrash<V> for GmailPimBackend {
     /// The `TRASH` label, when listed.
     async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
         let labels = self.labels(io).await?.into_iter();
@@ -858,7 +858,7 @@ impl<V: NetIo + Yields<ProcessExec> + TimeIo> PimMessageTrash<V> for GmailPimBac
 
 impl GmailPimBackend {
     /// The vacation settings (`settings.getVacation`).
-    async fn vacation<V: NetIo + Yields<ProcessExec>>(
+    async fn vacation<V: NetIo + Yields<PimSecretGet>>(
         &mut self,
         io: Io<V>,
     ) -> Result<GmailVacationSettings> {
@@ -868,7 +868,7 @@ impl GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimVacationGet<V> for GmailPimBackend {
     /// The auto-reply, its window read from epoch milliseconds into UTC.
     async fn vacation_get(&mut self, io: Io<V>) -> Result<PimVacation> {
         let settings = self.vacation(io).await?;
@@ -887,7 +887,7 @@ impl<V: NetIo + Yields<ProcessExec>> PimVacationGet<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<ProcessExec>> PimVacationSet<V> for GmailPimBackend {
+impl<V: NetIo + Yields<PimSecretGet>> PimVacationSet<V> for GmailPimBackend {
     /// Changes what `patch` names in the settings read first, as
     /// `settings.updateVacation` replaces them whole, then reads the
     /// auto-reply again.
@@ -1266,9 +1266,8 @@ mod tests {
             search::{PimSearchFilter, PimSearchText},
             vacation::PimVacationGet,
         },
-        secret::PimSecret,
+        secret::{PimSecretGet, PimSecretKey},
     };
-    use io_process::ProcessExec;
     use secrecy::SecretString;
     use serde_json::json;
 
@@ -1280,14 +1279,15 @@ mod tests {
     vocab! {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
-            Process(ProcessExec),
+            SecretGet(PimSecretGet),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`: its output and what it wrote.
+    /// each read the next of `reads`, each token asked `t`: its output and
+    /// what it wrote, with a line in angle brackets for each token asked.
     fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1318,7 +1318,11 @@ mod tests {
                 HandYield::Net(NetYield::Close(_)) => {
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
                 }
-                _ => panic!("a kept session asks no other request"),
+                HandYield::SecretGet(PimSecretKey(key)) => {
+                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
+                    answer.reply(HandOutput::SecretGet(Ok(SecretString::from("t"))));
+                }
+                _ => panic!("a binding asks no other request"),
             }
         };
 
@@ -1337,7 +1341,7 @@ mod tests {
         let mut session = GmailSession::new(SecretString::from("Bearer t"));
         session.layer.probe = false;
         let config = GmailPimConfig {
-            token: PimSecret::Raw(SecretString::from("t")),
+            token: PimSecretKey(0),
             user_id: String::from("me"),
             alpn: Vec::new(),
         };
@@ -1360,7 +1364,8 @@ mod tests {
     }
 
     /// A session opens on the token as a bearer credential, the owner and
-    /// the ALPN of the account, no request sent, and is kept after.
+    /// the ALPN of the account, the token asked of the host, no request
+    /// sent, and is kept after.
     #[test]
     fn a_session_opens_on_the_bearer_token_and_is_kept() {
         use secrecy::ExposeSecret;
@@ -1375,11 +1380,12 @@ mod tests {
         assert_eq!("Bearer t", session.http_auth.expose_secret());
         assert_eq!("a@x.org", session.user_id);
         assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
-        assert!(written.is_empty());
+        assert_eq!("<get 0>\r\n", written);
 
         gmail.session.as_mut().unwrap().user_id = String::from("kept");
-        let (session, _) = hand(&[], gmail.session(IO));
+        let (session, written) = hand(&[], gmail.session(IO));
         assert_eq!("kept", session.unwrap().user_id);
+        assert!(written.is_empty());
     }
 
     /// The window reads epoch milliseconds into UTC, any other value kept

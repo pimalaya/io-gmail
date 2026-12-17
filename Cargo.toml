@@ -20,7 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["client"]
 client = ["dep:io-free", "dep:io-http", "dep:io-net", "io-http/client", "io-http/serde", "dep:log", "dep:secrecy", "dep:serde_json", "dep:url"]
 schemars = ["dep:schemars"]
-pim = ["client", "dep:chrono", "dep:io-pim", "dep:io-process", "dep:io-time", "dep:mime-rs"]
+pim = ["client", "dep:chrono", "dep:io-pim", "dep:io-time", "dep:mime-rs"]
 
 [[test]]
 name = "batch"
@@ -75,7 +75,6 @@ io-free = { version = "0.1", default-features = false, optional = true }
 io-http = { version = "0.9", default-features = false, optional = true }
 io-net = { version = "0.1", default-features = false, optional = true }
 io-pim = { version = "0.1", default-features = false, optional = true }
-io-process = { version = "0.1", default-features = false, optional = true }
 io-time = { version = "0.1", default-features = false, optional = true }
 log = { version = "0.4", default-features = false, optional = true }
 mime-rs = { version = "0.2", default-features = false, features = ["parser"], optional = true }
@@ -93,8 +92,7 @@ io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2"
 io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim.git = "https://github.com/pimalaya/io-pim"
-io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-pim = { path = "../io-pim" }
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
