@@ -92,7 +92,7 @@ io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2"
 io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim.git = "https://github.com/pimalaya/io-pim"
+io-pim = { path = "../io-pim" }
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }

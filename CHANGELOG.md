@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added `GmailSendError::http_send_error` and `GmailHistoryPollError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain, `None` for a request refused before any byte of it was sent (`HttpSendError::is_refused`).
+- Added to the `pim` feature the declarations of io-pim's `apps-only-declare`: `GmailPimBackend` implements `PimCapabilities` (the rows of what Gmail serves of the contract, each with its level and note) and `PimSession` (the session built on its token before a command, no request sent), so that io-pim's `pim_backends!` delegates every capability to it.
 
 ### Removed
 

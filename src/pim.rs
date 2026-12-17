@@ -6,6 +6,10 @@
 //! as labels, copies and moves messages between labels and deletes them,
 //! reads and changes the auto-reply, over the session it keeps between
 //! calls, its token asked of the host when the session opens.
+//!
+//! It declares what it serves, each capability with its level and its
+//! note (io-pim's `PimCapabilities`), and its session is built before a
+//! command, no request sent (`PimSession`).
 
 use core::{error::Error, iter, time::Duration};
 
@@ -20,6 +24,10 @@ use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use io_free::{io::Io, vocab::Yields};
 use io_net::NetIo;
 use io_pim::{
+    capability::{
+        PimCapabilities, PimCapability as C, PimSearchOption as O,
+        PimSupport::{self, Full, None as Not, Partial},
+    },
     error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
@@ -43,6 +51,7 @@ use io_pim::{
         },
     },
     secret::{PimSecretGet, PimSecretKey},
+    session::PimSession,
 };
 use io_time::{TimeAsk, TimeIo};
 use mime::{
@@ -98,6 +107,16 @@ const BATCH_DEFAULT_WAIT: Duration = Duration::from_secs(1);
 const BATCH_MAX_WAIT: Duration = Duration::from_secs(10);
 /// The largest page `messages.list` serves.
 const LIST_MAX_RESULTS: u32 = 500;
+
+/// Where the text clauses differ.
+const TEXT: &str =
+    "whole words and phrases; a prefix (a trailing `*`) refused, Gmail having no prefix search";
+
+/// Where the date clauses differ.
+const DATE: &str = "compared with the received date, in UTC days, rather than `Date:`";
+
+/// What a page-local sort leaves out.
+const PAGE_SORT: &str = "orders the fetched page only, the server answering in its own order";
 
 /// The Gmail account: the OAuth 2.0 token, the owner of the mailbox and
 /// the protocols an `https` connection offers through ALPN.
@@ -347,6 +366,101 @@ impl GmailPimBackend {
         }
 
         Ok(PimMessagesDone { count, errors })
+    }
+}
+
+impl PimCapabilities for GmailPimBackend {
+    const CAPABILITIES: &'static [(C, PimSupport)] = &[
+        (C::MailboxList, Full),
+        (C::EnvelopeList, Full),
+        (C::MessageRead, Full),
+        (C::AttachmentList, Full),
+        (C::MessageMove, Full),
+        (C::FlagsSeen, Full),
+        (C::FlagsFlagged, Full),
+        (C::Search(O::Text), Partial(TEXT)),
+        (C::Search(O::Title), Partial(TEXT)),
+        (
+            C::Search(O::Body),
+            Partial(
+                "a word anywhere in the message, headers included; a prefix (a trailing `*`) refused, Gmail having no prefix search",
+            ),
+        ),
+        (C::Search(O::From), Partial(TEXT)),
+        (C::Search(O::To), Partial(TEXT)),
+        (C::Search(O::Cc), Partial(TEXT)),
+        (C::Search(O::Bcc), Partial(TEXT)),
+        (C::Search(O::With), Partial(TEXT)),
+        (C::Search(O::IsRead), Full),
+        (C::Search(O::IsFlagged), Full),
+        (C::Search(O::IsAnswered), Not("Gmail has no label for it")),
+        (C::Search(O::IsDraft), Full),
+        (
+            C::Search(O::Tag),
+            Partial("`$Important` and `$Junk` only, as labels"),
+        ),
+        (
+            C::Search(O::HasAttachment),
+            Partial("Gmail's `has:attachment`, which counts inline images too"),
+        ),
+        (C::Search(O::Date), Partial(DATE)),
+        (C::Search(O::DateInstant), Partial(DATE)),
+        (C::Search(O::Mid), Full),
+        (C::Search(O::SortNewestFirst), Partial(PAGE_SORT)),
+        (C::Search(O::SortOldestFirst), Partial(PAGE_SORT)),
+        (C::Search(O::SortTitle), Partial(PAGE_SORT)),
+        (C::Search(O::SortSender), Partial(PAGE_SORT)),
+        (
+            C::Search(O::SortRelevance),
+            Not("no ranking without an index; a pimdir store's index ranks"),
+        ),
+        (C::MailboxCreate, Full),
+        (C::MailboxRename, Full),
+        (
+            C::MailboxDelete,
+            Partial(
+                "the label goes, its messages staying under their other labels or in All Mail and its sublabels under their full names",
+            ),
+        ),
+        (C::FlagsImportant, Full),
+        (
+            C::FlagsJunk,
+            Partial("the `SPAM` label, which moves the message to Spam"),
+        ),
+        (C::Vacation, Full),
+        (
+            C::EnvelopeSearch,
+            Partial("text matches by words, as the Gmail search box does"),
+        ),
+        (
+            C::MessageAdd,
+            Partial("inserted as `messages.insert` does: no filters, no spam scan"),
+        ),
+        (
+            C::MessageCopy,
+            Partial(
+                "the message is added to the target mailbox rather than duplicated, so both share flags, and deleting one deletes both",
+            ),
+        ),
+        (C::MessageRemove, Full),
+        (C::MessageTrash, Full),
+        (C::FlagsAnswered, Not("Gmail has no label for it")),
+        (
+            C::FlagsDraft,
+            Not(
+                "Gmail applies `DRAFT` itself and refuses it from a client; `gmail drafts` makes a draft",
+            ),
+        ),
+        (C::Submit, Full),
+        (C::SubmitCopy, Full),
+    ];
+}
+
+impl<V: Yields<PimSecretGet>> PimSession<V> for GmailPimBackend {
+    /// The kept session, else one built on the token ([`Self::session`]),
+    /// no request sent.
+    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
+        self.session(io).await.map(drop)
     }
 }
 
@@ -1052,6 +1166,7 @@ fn unanswered(err: GmailBatchResponseError) -> PimError {
             sources: iter::once(format!("HTTP {}", api.status))
                 .chain(api.reasons.iter().map(|reason| pim_text_sanitize(reason)))
                 .collect(),
+            origin: None,
         },
         GmailBatchResponseError::ParseResponse(_) => {
             let text = "Cannot parse the Gmail message";
