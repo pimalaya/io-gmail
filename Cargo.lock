@@ -553,7 +553,6 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#0f1fe6df8a52e08ae9af71e36a96a7b5c2a0af51"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -615,7 +614,6 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim#b04f265448d04ddd2449bbf569c49c22c272e5fe"
 dependencies = [
  "chrono",
  "io-free",

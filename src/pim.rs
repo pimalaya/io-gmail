@@ -1,15 +1,18 @@
 //! # PIM
 //!
-//! Gmail as a backend of io-pim's contract: [`GmailPimBackend`] lists the
+//! Gmail as a backend of io-pim's contract: [`GmailPimConfig`] lists the
 //! labels as mailboxes and the envelopes of one, searches them, reads and
-//! sends a message and adds one to a label, writes the flags of messages
-//! as labels, copies and moves messages between labels and deletes them,
-//! reads and changes the auto-reply, over the session it keeps between
-//! calls, its token asked of the host when the session opens.
+//! sends a message and adds one to a label, files the copy of a message
+//! sent by labelling it, writes the flags of messages as labels, copies
+//! and moves messages between labels and deletes them, reads and changes
+//! the auto-reply, on the [`GmailSession`] its caller lends: the
+//! credential and the HTTP connections.
 //!
 //! It declares what it serves, each capability with its level and its
-//! note (io-pim's `PimCapabilities`), and its session is built before a
-//! command, no request sent (`PimSession`).
+//! note (io-pim's `PimCapabilities`). It opens the session on the token
+//! given in clear, no request sent, and closes it by closing its
+//! connections (`PimSessionOpen`); the HTTP layer reconnecting itself, the
+//! session is never lost.
 
 use core::{error::Error, iter, time::Duration};
 
@@ -21,7 +24,7 @@ use alloc::{
 };
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
-use io_free::{io::Io, vocab::Yields};
+use io_free::{buffer::Handle, io::Io};
 use io_net::NetIo;
 use io_pim::{
     capability::{
@@ -30,7 +33,7 @@ use io_pim::{
     },
     error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
-        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopes},
+        envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopeListParams, PimEnvelopes},
         flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_message_id, pim_message_ids},
         mailbox::{
@@ -39,8 +42,10 @@ use io_pim::{
             pim_mailbox_resolve,
         },
         message::{
-            PimDeletion, PimMessage, PimMessageAdd, PimMessageCopy, PimMessageGet, PimMessageMove,
-            PimMessageTrash, PimMessagesDeleted, PimMessagesDone, PimSubmit, pim_message_missing,
+            PimDeletion, PimMessage, PimMessageAdd, PimMessageAddParams, PimMessageAdded,
+            PimMessageCopy, PimMessageFileParams, PimMessageGet, PimMessageMove, PimMessageTrash,
+            PimMessagesDeleted, PimMessagesDone, PimSubmit, PimSubmitOutput, PimSubmitParams,
+            pim_message_missing,
         },
         search::{
             PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
@@ -50,8 +55,7 @@ use io_pim::{
             PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
         },
     },
-    secret::{PimSecretGet, PimSecretKey},
-    session::PimSession,
+    session::{PimBackend, PimSession, PimSessionOpen},
 };
 use io_time::{TimeAsk, TimeIo};
 use mime::{
@@ -118,258 +122,244 @@ const DATE: &str = "compared with the received date, in UTC days, rather than `D
 /// What a page-local sort leaves out.
 const PAGE_SORT: &str = "orders the fetched page only, the server answering in its own order";
 
-/// The Gmail account: the OAuth 2.0 token, the owner of the mailbox and
-/// the protocols an `https` connection offers through ALPN.
+/// The Gmail account: the owner of the mailbox and the protocols an
+/// `https` connection offers through ALPN, the OAuth 2.0 token given in
+/// clear when the session opens.
 pub struct GmailPimConfig {
-    /// The key of the bearer token.
-    pub token: PimSecretKey,
     /// The owner of the mailbox, `me` or an address.
     pub user_id: String,
     /// The protocols an `https` connection offers through ALPN.
     pub alpn: Vec<String>,
 }
 
-/// The Gmail backend: its configuration, the session it keeps between
-/// calls, and the id and bytes of the message it sent last, whose copy a
-/// label files.
-pub struct GmailPimBackend {
-    /// The account.
-    pub config: GmailPimConfig,
-    /// The session kept between calls.
-    pub session: Option<GmailSession>,
-    /// The message sent last, by id, until a copy of it is added.
-    pub sent: Option<(String, Vec<u8>)>,
+/// Every label (`labels.list`), in Gmail's order.
+async fn label_list<V: NetIo>(io: Io<V>, session: &mut GmailSession) -> Result<Vec<GmailLabel>> {
+    let list = async |http, auth: &_, user: &_| gmail_label_list(http, auth, user).await;
+    Ok(session.run(io, list).await.map_err(failed)?.labels)
 }
 
-impl GmailPimBackend {
-    /// The kept session, else one built on the token asked of the host, no
-    /// request sent. A refused token stays with the host.
-    pub async fn session<V: Yields<PimSecretGet>>(
-        &mut self,
-        io: Io<V>,
-    ) -> Result<&mut GmailSession> {
-        if let Some(kept) = self.session.take() {
-            return Ok(self.session.insert(kept));
-        }
+/// The id of the label `mailbox` names by id, else by name, else by role;
+/// several names or roles are refused, and none is `mailbox-not-found`.
+async fn resolve<V: NetIo>(io: Io<V>, session: &mut GmailSession, mailbox: &str) -> Result<String> {
+    let labels = label_list(io, session).await?;
+    let listed = labels
+        .iter()
+        .map(|l| (l.id.as_str(), Some(l.name.as_str()), role(&l.id)));
+    let text = format!("Gmail has no label `{mailbox}`, by id, name or role");
+    let not_found = || PimError::new(PimErrorCode::MailboxNotFound, text);
+    pim_mailbox_resolve(mailbox, listed)?.ok_or_else(not_found)
+}
 
-        let token = io.r#yield::<PimSecretGet, _, _>(self.config.token, |token| token);
-        let token = token.await?;
-        let auth = format!("Bearer {}", token.expose_secret());
-        let mut session = GmailSession::new(SecretString::from(auth));
-        session.user_id = self.config.user_id.clone();
-        session.layer.alpn = self.config.alpn.clone();
-        Ok(self.session.insert(session))
-    }
+/// The thread of the first `In-Reply-To:` parent of `message` the account
+/// holds, found by `rfc822msgid:`: Gmail threads a message by its
+/// `threadId` alone. A parent a query cannot carry is skipped.
+async fn thread<V: NetIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    message: &[u8],
+) -> Result<Option<String>> {
+    let opts = MimeParseOptions {
+        structure_depth: Some(0),
+        ..Default::default()
+    };
+    let parents = MimeCst::parse_with(message, opts)
+        .root
+        .header::<IN_REPLY_TO>();
+    let parents = parents.unwrap_or_default().into_iter();
+    let parents = parents.filter_map(|id| pim_message_id(&id)).filter(|id| {
+        let quoted = |c| matches!(c, '"' | '{' | '}' | '(' | ')');
+        id.chars().all(|c| c.is_ascii_graphic() && !quoted(c))
+    });
 
-    /// Every label (`labels.list`), in Gmail's order.
-    async fn labels<V: NetIo + Yields<PimSecretGet>>(
-        &mut self,
-        io: Io<V>,
-    ) -> Result<Vec<GmailLabel>> {
-        let session = self.session(io).await?;
-        let list = async |http, auth: &_, user: &_| gmail_label_list(http, auth, user).await;
-        Ok(session.run(io, list).await.map_err(failed)?.labels)
-    }
-
-    /// The id of the label `mailbox` names by id, else by name, else by
-    /// role; several names or roles are refused, and none is
-    /// `mailbox-not-found`.
-    async fn resolve<V: NetIo + Yields<PimSecretGet>>(
-        &mut self,
-        io: Io<V>,
-        mailbox: &str,
-    ) -> Result<String> {
-        let labels = self.labels(io).await?;
-        let listed = labels
-            .iter()
-            .map(|l| (l.id.as_str(), Some(l.name.as_str()), role(&l.id)));
-        let text = format!("Gmail has no label `{mailbox}`, by id, name or role");
-        let not_found = || PimError::new(PimErrorCode::MailboxNotFound, text);
-        pim_mailbox_resolve(mailbox, listed)?.ok_or_else(not_found)
-    }
-
-    /// The thread of the first `In-Reply-To:` parent of `message` the
-    /// account holds, found by `rfc822msgid:`: Gmail threads a message by
-    /// its `threadId` alone. A parent a query cannot carry is skipped.
-    async fn thread<V: NetIo + Yields<PimSecretGet>>(
-        &mut self,
-        io: Io<V>,
-        message: &[u8],
-    ) -> Result<Option<String>> {
-        let opts = MimeParseOptions {
-            structure_depth: Some(0),
+    for parent in parents {
+        let q = format!("rfc822msgid:{parent}");
+        let params = GmailMessageListParams {
+            q: Some(&q),
+            max_results: Some(1),
+            include_spam_trash: true,
             ..Default::default()
         };
-        let parents = MimeCst::parse_with(message, opts)
-            .root
-            .header::<IN_REPLY_TO>();
-        let parents = parents.unwrap_or_default().into_iter();
-        let parents = parents.filter_map(|id| pim_message_id(&id)).filter(|id| {
-            let quoted = |c| matches!(c, '"' | '{' | '}' | '(' | ')');
-            id.chars().all(|c| c.is_ascii_graphic() && !quoted(c))
-        });
-
-        for parent in parents {
-            let q = format!("rfc822msgid:{parent}");
-            let params = GmailMessageListParams {
-                q: Some(&q),
-                max_results: Some(1),
-                include_spam_trash: true,
-                ..Default::default()
-            };
-            let session = self.session(io).await?;
-            let list = async |http, auth: &_, user: &_| {
-                gmail_message_list(http, auth, user, &params).await
-            };
-            let messages = session.run(io, list).await.map_err(failed)?.messages;
-            if let Some(thread_id) = messages.into_iter().find_map(|m| m.thread_id) {
-                return Ok(Some(thread_id));
-            }
+        let list =
+            async |http, auth: &_, user: &_| gmail_message_list(http, auth, user, &params).await;
+        let messages = session.run(io, list).await.map_err(failed)?.messages;
+        if let Some(thread_id) = messages.into_iter().find_map(|m| m.thread_id) {
+            return Ok(Some(thread_id));
         }
-
-        Ok(None)
     }
 
-    /// The messages of `ids` in `format` by batched `messages.get`, one
-    /// answer per id in order.
-    async fn messages<V: NetIo + Yields<PimSecretGet> + TimeIo>(
-        &mut self,
-        io: Io<V>,
-        ids: &[impl AsRef<str>],
-        format: GmailMessageFormat,
-    ) -> Result<Vec<core::result::Result<GmailMessage, GmailBatchResponseError>>> {
-        let session = self.session(io).await?;
-        let requests = ids.iter().enumerate().map(|(index, id)| {
-            GmailBatchRequest::message_get(index, &session.user_id, id.as_ref(), format, &[])
-        });
-        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
-        self.batch(io, &requests.map_err(failed)?).await
-    }
+    Ok(None)
+}
 
-    /// The answers to `requests`, one per request in order, at most
-    /// [`BATCH_SIZE`] calls a batch; a throttled call, or a `GET` answered
-    /// 5xx, is sent again after the round's longest `Retry-After`, up to
-    /// [`BATCH_RETRIES`] times, a call left unanswered `Missing`.
-    async fn batch<V: NetIo + Yields<PimSecretGet> + TimeIo, T: DeserializeOwned>(
-        &mut self,
-        io: Io<V>,
-        requests: &[GmailBatchRequest],
-    ) -> Result<Vec<core::result::Result<T, GmailBatchResponseError>>> {
-        let session = self.session(io).await?;
-        let mut answers = Vec::from_iter(requests.iter().map(|_| None));
-        let mut pending = Vec::from_iter(0..requests.len());
+/// The messages of `ids` in `format` by batched `messages.get`, one answer
+/// per id in order.
+async fn messages<V: NetIo + TimeIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    ids: &[impl AsRef<str>],
+    format: GmailMessageFormat,
+) -> Result<Vec<core::result::Result<GmailMessage, GmailBatchResponseError>>> {
+    let requests = ids.iter().enumerate().map(|(index, id)| {
+        GmailBatchRequest::message_get(index, &session.user_id, id.as_ref(), format, &[])
+    });
+    let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
+    batch(io, session, &requests.map_err(failed)?).await
+}
 
-        for attempt in 0..=BATCH_RETRIES {
-            let (mut retry, mut wait) = (Vec::new(), Duration::ZERO);
+/// The answers to `requests`, one per request in order, at most
+/// [`BATCH_SIZE`] calls a batch; a throttled call, or a `GET` answered
+/// 5xx, is sent again after the round's longest `Retry-After`, up to
+/// [`BATCH_RETRIES`] times, a call left unanswered `Missing`.
+async fn batch<V: NetIo + TimeIo, T: DeserializeOwned>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    requests: &[GmailBatchRequest],
+) -> Result<Vec<core::result::Result<T, GmailBatchResponseError>>> {
+    let mut answers = Vec::from_iter(requests.iter().map(|_| None));
+    let mut pending = Vec::from_iter(0..requests.len());
 
-            for chunk in pending.chunks(BATCH_SIZE) {
-                let batch = Vec::from_iter(chunk.iter().filter_map(|i| requests.get(*i).cloned()));
-                let send = async |http, auth: &_, _: &_| gmail_batch(http, auth, &batch).await;
-                let responses = session.run(io, send).await.map_err(failed)?;
+    for attempt in 0..=BATCH_RETRIES {
+        let (mut retry, mut wait) = (Vec::new(), Duration::ZERO);
 
-                for response in responses {
-                    let Some(index) = response.id.parse().ok().filter(|i| chunk.contains(i)) else {
-                        continue;
-                    };
-                    let safe = requests[index].method == "GET";
-                    let worth = |api: &GmailApiError| {
-                        api.is_rate_limited()
-                            || (safe && matches!(api.status, 500 | 502 | 503 | 504))
-                    };
+        for chunk in pending.chunks(BATCH_SIZE) {
+            let batch = Vec::from_iter(chunk.iter().filter_map(|i| requests.get(*i).cloned()));
+            let send = async |http, auth: &_, _: &_| gmail_batch(http, auth, &batch).await;
+            let responses = session.run(io, send).await.map_err(failed)?;
 
-                    match response.result {
-                        Err(err) if attempt < BATCH_RETRIES && err.api().is_some_and(worth) => {
-                            wait = wait.max(err.retry_after().unwrap_or(BATCH_DEFAULT_WAIT));
-                            retry.push(index);
-                        }
-                        result => answers[index] = Some(result),
+            for response in responses {
+                let Some(index) = response.id.parse().ok().filter(|i| chunk.contains(i)) else {
+                    continue;
+                };
+                let safe = requests[index].method == "GET";
+                let worth = |api: &GmailApiError| {
+                    api.is_rate_limited() || (safe && matches!(api.status, 500 | 502 | 503 | 504))
+                };
+
+                match response.result {
+                    Err(err) if attempt < BATCH_RETRIES && err.api().is_some_and(worth) => {
+                        wait = wait.max(err.retry_after().unwrap_or(BATCH_DEFAULT_WAIT));
+                        retry.push(index);
                     }
+                    result => answers[index] = Some(result),
                 }
             }
-
-            if retry.is_empty() {
-                break;
-            }
-
-            let _ = io.sleep(wait.min(BATCH_MAX_WAIT)).await;
-            pending = retry;
         }
 
-        let mut done = Vec::with_capacity(answers.len());
-        for answer in answers {
-            done.push(answer.unwrap_or(Err(GmailBatchResponseError::Missing)));
+        if retry.is_empty() {
+            break;
         }
-        Ok(done)
+
+        let _ = io.sleep(wait.min(BATCH_MAX_WAIT)).await;
+        pending = retry;
     }
 
-    /// The ids of `ids` whose message carries `label`, as a batched
-    /// `messages.get` tells, Gmail ids naming messages account-wide; each
-    /// other one, or one Gmail could not answer, an item error.
-    async fn labelled<'a, V: NetIo + Yields<PimSecretGet> + TimeIo>(
-        &mut self,
-        io: Io<V>,
-        label: &str,
-        ids: &[&'a str],
-    ) -> Result<(Vec<&'a str>, Vec<(Option<String>, PimError)>)> {
-        let answers = self.messages(io, ids, GmailMessageFormat::Minimal).await?;
-        let (mut found, mut errors) = (Vec::new(), Vec::new());
+    let mut done = Vec::with_capacity(answers.len());
+    for answer in answers {
+        done.push(answer.unwrap_or(Err(GmailBatchResponseError::Missing)));
+    }
+    Ok(done)
+}
 
-        for (id, answer) in ids.iter().zip(answers) {
-            match answer {
-                Ok(message) if message.label_ids.iter().any(|held| held == label) => {
-                    found.push(*id)
-                }
-                Err(err) if !err.api().is_some_and(unknown) => {
-                    errors.push((Some(id.to_string()), unanswered(err)))
-                }
-                _ => errors.push(pim_message_missing(id)),
+/// The ids of `ids` whose message carries `label`, as a batched
+/// `messages.get` tells, Gmail ids naming messages account-wide; each other
+/// one, or one Gmail could not answer, an item error.
+async fn labelled<'a, V: NetIo + TimeIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    label: &str,
+    ids: &[&'a str],
+) -> Result<(Vec<&'a str>, Vec<(Option<String>, PimError)>)> {
+    let answers = messages(io, session, ids, GmailMessageFormat::Minimal).await?;
+    let (mut found, mut errors) = (Vec::new(), Vec::new());
+
+    for (id, answer) in ids.iter().zip(answers) {
+        match answer {
+            Ok(message) if message.label_ids.iter().any(|held| held == label) => found.push(*id),
+            Err(err) if !err.api().is_some_and(unknown) => {
+                errors.push((Some(id.to_string()), unanswered(err)))
             }
+            _ => errors.push(pim_message_missing(id)),
         }
-
-        Ok((found, errors))
     }
 
-    /// Adds `add` and removes `remove` on each message of `ids` by a
-    /// batched `messages.modify`, as [`Self::write`] counts it.
-    async fn modify<V: NetIo + Yields<PimSecretGet> + TimeIo>(
-        &mut self,
-        io: Io<V>,
-        (ids, errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
-        add: &[String],
-        remove: &[String],
-    ) -> Result<PimMessagesDone> {
-        let session = self.session(io).await?;
-        let requests = ids.iter().enumerate().map(|(index, id)| {
-            GmailBatchRequest::message_modify(index, &session.user_id, id, add, remove)
-        });
-        let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
-        let requests = requests.map_err(failed)?;
-        self.write(io, (ids, errors), &requests).await
+    Ok((found, errors))
+}
+
+/// Adds `add` and removes `remove` on each message of `ids` by a batched
+/// `messages.modify`, as [`write`] counts it.
+async fn modify<V: NetIo + TimeIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    (ids, errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
+    add: &[String],
+    remove: &[String],
+) -> Result<PimMessagesDone> {
+    let requests = ids.iter().enumerate().map(|(index, id)| {
+        GmailBatchRequest::message_modify(index, &session.user_id, id, add, remove)
+    });
+    let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
+    let requests = requests.map_err(failed)?;
+    write(io, session, (ids, errors), &requests).await
+}
+
+/// Sends `requests`, one write per message of `ids`, batched: how many
+/// Gmail wrote, each other one an item error after `errors`.
+async fn write<V: NetIo + TimeIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    (ids, mut errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
+    requests: &[GmailBatchRequest],
+) -> Result<PimMessagesDone> {
+    let answers = batch::<_, IgnoredAny>(io, session, requests).await?;
+    let mut count = 0;
+
+    for (id, answer) in ids.iter().zip(answers) {
+        match answer {
+            Ok(_) => count += 1,
+            Err(err) => errors.push((Some(id.to_string()), unanswered(err))),
+        }
     }
 
-    /// Sends `requests`, one write per message of `ids`, batched: how many
-    /// Gmail wrote, each other one an item error after `errors`.
-    async fn write<V: NetIo + Yields<PimSecretGet> + TimeIo>(
-        &mut self,
-        io: Io<V>,
-        (ids, mut errors): (Vec<&str>, Vec<(Option<String>, PimError)>),
-        requests: &[GmailBatchRequest],
-    ) -> Result<PimMessagesDone> {
-        let answers = self.batch::<_, IgnoredAny>(io, requests).await?;
-        let mut count = 0;
+    Ok(PimMessagesDone { count, errors })
+}
 
-        for (id, answer) in ids.iter().zip(answers) {
-            match answer {
-                Ok(_) => count += 1,
-                Err(err) => errors.push((Some(id.to_string()), unanswered(err))),
-            }
-        }
+impl PimBackend for GmailPimConfig {
+    type Session = GmailSession;
+}
 
-        Ok(PimMessagesDone { count, errors })
+impl PimSession for GmailSession {
+    /// The connections of the HTTP layer, the streams' too.
+    fn handles(&self) -> Vec<Handle> {
+        self.layer.handles()
     }
 }
 
-impl PimCapabilities for GmailPimBackend {
+impl<V: NetIo> PimSessionOpen<V> for GmailPimConfig {
+    /// Builds the session on `secret` as a bearer token, empty when none
+    /// is given, for the owner and the ALPN of the account, no request
+    /// sent: a token Gmail refuses fails the first request, coded
+    /// `secret`.
+    async fn session_open(&self, _io: Io<V>, secret: Option<SecretString>) -> Result<GmailSession> {
+        let secret = secret.unwrap_or_else(|| SecretString::from(""));
+        let auth = format!("Bearer {}", secret.expose_secret());
+        let mut session = GmailSession::new(SecretString::from(auth));
+        session.user_id = self.user_id.clone();
+        session.layer.alpn = self.alpn.clone();
+        Ok(session)
+    }
+
+    /// Nothing: the HTTP layer reconnects itself.
+    async fn session_keep(&self, _io: Io<V>, _session: &mut GmailSession) -> Result<()> {
+        Ok(())
+    }
+
+    /// Closes every connection of the HTTP layer, the streams' too.
+    async fn session_close(&self, io: Io<V>, mut session: GmailSession) -> Result<()> {
+        let closed = session.layer.close(io).await;
+        closed.map_err(|err| PimError::caused(PimErrorCode::Session, &err))
+    }
+}
+
+impl PimCapabilities for GmailPimConfig {
     const CAPABILITIES: &'static [(C, PimSupport)] = &[
         (C::MailboxList, Full),
         (C::EnvelopeList, Full),
@@ -456,20 +446,17 @@ impl PimCapabilities for GmailPimBackend {
     ];
 }
 
-impl<V: Yields<PimSecretGet>> PimSession<V> for GmailPimBackend {
-    /// The kept session, else one built on the token ([`Self::session`]),
-    /// no request sent.
-    async fn session_open(&mut self, io: Io<V>) -> Result<()> {
-        self.session(io).await.map(drop)
-    }
-}
-
-impl<V: NetIo + Yields<PimSecretGet>> PimMailboxList<V> for GmailPimBackend {
+impl<V: NetIo> PimMailboxList<V> for GmailPimConfig {
     /// Every label, in Gmail's order, a system label carrying its role;
     /// with `counts`, each counted by its own `labels.get`, a refused one
     /// listed without counts beside its item error.
-    async fn mailbox_list(&mut self, io: Io<V>, counts: bool) -> Result<PimMailboxes> {
-        let labels = self.labels(io).await?;
+    async fn mailbox_list(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        counts: bool,
+    ) -> Result<PimMailboxes> {
+        let labels = label_list(io, session).await?;
         let (mut mailboxes, mut errors) = (Vec::new(), Vec::new());
 
         for label in labels {
@@ -478,7 +465,6 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxList<V> for GmailPimBackend {
                 continue;
             }
 
-            let session = self.session(io).await?;
             let id = label.id.as_str();
             let get = async |http, auth: &_, user: &_| gmail_label_get(http, auth, user, id).await;
             match session.run(io, get).await {
@@ -497,23 +483,23 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxList<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimMailboxCreate<V> for GmailPimBackend {
+impl<V: NetIo> PimMailboxCreate<V> for GmailPimConfig {
     /// Creates the label `name` at the top, or under `parent`, resolved as
     /// listed, as `<parent>/<name>`, Gmail nesting labels by name; a name a
     /// label holds already (HTTP 409) is `mailbox-duplicate`.
     async fn mailbox_create(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         name: &str,
         parent: Option<&str>,
     ) -> Result<(Option<String>, String)> {
         let parent = match parent {
-            Some(parent) => Some(self.resolve(io, parent).await?),
+            Some(parent) => Some(resolve(io, session, parent).await?),
             None => None,
         };
         pim_mailbox_level(name, '/')?;
 
-        let session = self.session(io).await?;
         let full = match parent.as_deref() {
             Some(id) => {
                 let get =
@@ -541,20 +527,20 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxCreate<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimMailboxRename<V> for GmailPimBackend {
+impl<V: NetIo> PimMailboxRename<V> for GmailPimConfig {
     /// Renames the last level of the label, resolved as listed, to `name`
     /// (`labels.patch`, its colour and visibility kept), and each of its
     /// sublabels too, Gmail nesting labels by name alone; its id kept.
     async fn mailbox_rename(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         mailbox: &str,
         name: &str,
     ) -> Result<(Option<String>, String)> {
-        let id = self.resolve(io, mailbox).await?;
+        let id = resolve(io, session, mailbox).await?;
         pim_mailbox_level(name, '/')?;
 
-        let session = self.session(io).await?;
         let get = async |http, auth: &_, user: &_| gmail_label_get(http, auth, user, &id).await;
         let current = session.run(io, get).await.map_err(failed)?.name;
         let renamed = match current.rsplit_once('/') {
@@ -563,14 +549,13 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxRename<V> for GmailPimBackend {
         };
 
         let prefix = format!("{current}/");
-        let labels = self.labels(io).await?.into_iter();
+        let labels = label_list(io, session).await?.into_iter();
         let sublabels = labels.filter_map(|label| {
             let rest = label.name.strip_prefix(&prefix)?;
             Some((label.id.clone(), format!("{renamed}/{rest}")))
         });
         let renames = Vec::from_iter(iter::once((id.clone(), renamed.clone())).chain(sublabels));
 
-        let session = self.session(io).await?;
         for (id, name) in renames {
             let label = GmailLabel {
                 id,
@@ -586,12 +571,16 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxRename<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimMailboxDelete<V> for GmailPimBackend {
+impl<V: NetIo> PimMailboxDelete<V> for GmailPimConfig {
     /// Deletes the label, resolved as listed (`labels.delete`), its messages
     /// staying under their other labels or in All Mail.
-    async fn mailbox_delete(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
-        let id = self.resolve(io, mailbox).await?;
-        let session = self.session(io).await?;
+    async fn mailbox_delete(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        mailbox: &str,
+    ) -> Result<String> {
+        let id = resolve(io, session, mailbox).await?;
         let delete =
             async |http, auth: &_, user: &_| gmail_label_delete(http, auth, user, &id).await;
         session.run(io, delete).await.map_err(failed)?;
@@ -599,7 +588,7 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMailboxDelete<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeList<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimEnvelopeList<V> for GmailPimConfig {
     /// The ids of the page in the label, resolved as listed, read one past
     /// it (Gmail gives a next page token after an exactly full last page
     /// too), then their metadata batched. A message deleted since is left
@@ -607,36 +596,35 @@ impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeList<V> for GmailPimBa
     /// being an estimate; no attachment mark, metadata holding no MIME
     /// structure.
     async fn envelope_list(
-        &mut self,
+        &self,
         io: Io<V>,
-        mailbox: &str,
-        page: u32,
-        size: Option<u32>,
-        _attachment: bool,
+        session: &mut GmailSession,
+        params: &PimEnvelopeListParams<'_>,
     ) -> Result<PimEnvelopes> {
-        let label = self.resolve(io, mailbox).await?;
-        self.envelopes(io, &label, None, page, size).await
+        let label = resolve(io, session, params.mailbox).await?;
+        envelopes(io, session, &label, None, params.page, params.size).await
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeSearch<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimEnvelopeSearch<V> for GmailPimConfig {
     /// The envelopes [`PimEnvelopeList`] reads, those of the messages the
     /// search's filter matches as one `q`, the Gmail search box syntax,
     /// then sorted in its order, the pages staying in Gmail's newest first.
     /// A date is sent as Unix seconds bounding its UTC day and compared
     /// with the internal date, when Gmail received the message.
     async fn envelope_search(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         mailbox: &str,
         search: &PimSearch<'_>,
         page: u32,
         size: Option<u32>,
         _attachment: bool,
     ) -> Result<PimEnvelopes> {
-        let label = self.resolve(io, mailbox).await?;
+        let label = resolve(io, session, mailbox).await?;
         let q = search.filter.map(gmail_q).transpose()?;
-        let mut listed = self.envelopes(io, &label, q.as_deref(), page, size).await?;
+        let mut listed = envelopes(io, session, &label, q.as_deref(), page, size).await?;
         if let Some(sort) = search.sort {
             pim_envelopes_sort(&mut listed.envelopes, Some(sort));
         }
@@ -644,92 +632,86 @@ impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimEnvelopeSearch<V> for GmailPim
     }
 }
 
-impl GmailPimBackend {
-    /// The envelopes of page `page` of `size` of the messages of `label`
-    /// matching `q`, as [`PimEnvelopeList`] reads them.
-    async fn envelopes<V: NetIo + Yields<PimSecretGet> + TimeIo>(
-        &mut self,
-        io: Io<V>,
-        label: &str,
-        q: Option<&str>,
-        page: u32,
-        size: Option<u32>,
-    ) -> Result<PimEnvelopes> {
-        let label = label.to_string();
-        let (start, end) = match size {
-            Some(size) => {
-                let start = (page.max(1) as usize - 1).saturating_mul(size as usize);
-                (start, start.saturating_add(size as usize))
-            }
-            None => (0, usize::MAX),
+/// The envelopes of page `page` of `size` of the messages of `label`
+/// matching `q`, as [`PimEnvelopeList`] reads them.
+async fn envelopes<V: NetIo + TimeIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+    label: &str,
+    q: Option<&str>,
+    page: u32,
+    size: Option<u32>,
+) -> Result<PimEnvelopes> {
+    let label = label.to_string();
+    let (start, end) = match size {
+        Some(size) => {
+            let start = (page.max(1) as usize - 1).saturating_mul(size as usize);
+            (start, start.saturating_add(size as usize))
+        }
+        None => (0, usize::MAX),
+    };
+    let (wanted, labels) = (end.saturating_add(1), vec![label.clone()]);
+    let (mut ids, mut token) = (Vec::new(), None::<String>);
+
+    while ids.len() < wanted {
+        let left = u32::try_from(wanted - ids.len()).unwrap_or(LIST_MAX_RESULTS);
+        let params = GmailMessageListParams {
+            q,
+            label_ids: &labels,
+            max_results: Some(left.min(LIST_MAX_RESULTS)),
+            page_token: token.as_deref(),
+            include_spam_trash: matches!(label.as_str(), SPAM | "TRASH"),
         };
-        let (wanted, labels) = (end.saturating_add(1), vec![label.clone()]);
-        let (mut ids, mut token) = (Vec::new(), None::<String>);
+        let list =
+            async |http, auth: &_, user: &_| gmail_message_list(http, auth, user, &params).await;
+        let listed = session.run(io, list).await.map_err(failed)?;
 
-        while ids.len() < wanted {
-            let left = u32::try_from(wanted - ids.len()).unwrap_or(LIST_MAX_RESULTS);
-            let params = GmailMessageListParams {
-                q,
-                label_ids: &labels,
-                max_results: Some(left.min(LIST_MAX_RESULTS)),
-                page_token: token.as_deref(),
-                include_spam_trash: matches!(label.as_str(), SPAM | "TRASH"),
-            };
-            let session = self.session(io).await?;
-            let list = async |http, auth: &_, user: &_| {
-                gmail_message_list(http, auth, user, &params).await
-            };
-            let listed = session.run(io, list).await.map_err(failed)?;
-
-            if listed.messages.is_empty() {
-                break;
-            }
-            ids.extend(listed.messages.into_iter().map(|message| message.id));
-
-            match listed.next_page_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
+        if listed.messages.is_empty() {
+            break;
         }
+        ids.extend(listed.messages.into_iter().map(|message| message.id));
 
-        let more = ids.len() > end;
-        ids.truncate(end);
-        let ids = ids.split_off(start.min(ids.len()));
-        let answers = self
-            .messages(io, &ids, GmailMessageFormat::Metadata)
-            .await?;
-        let (mut envelopes, mut errors) = (Vec::new(), Vec::new());
-
-        for (id, answer) in ids.into_iter().zip(answers) {
-            match answer {
-                Ok(message) => envelopes.push(envelope(message)),
-                Err(err) if err.is_not_found() => continue,
-                Err(err) => errors.push((Some(id), unanswered(err))),
-            }
+        match listed.next_page_token {
+            Some(next) => token = Some(next),
+            None => break,
         }
-
-        Ok(PimEnvelopes {
-            envelopes,
-            more,
-            total: None,
-            errors,
-        })
     }
+
+    let more = ids.len() > end;
+    ids.truncate(end);
+    let ids = ids.split_off(start.min(ids.len()));
+    let answers = messages(io, session, &ids, GmailMessageFormat::Metadata).await?;
+    let (mut envelopes, mut errors) = (Vec::new(), Vec::new());
+
+    for (id, answer) in ids.into_iter().zip(answers) {
+        match answer {
+            Ok(message) => envelopes.push(envelope(message)),
+            Err(err) if err.is_not_found() => continue,
+            Err(err) => errors.push((Some(id), unanswered(err))),
+        }
+    }
+
+    Ok(PimEnvelopes {
+        envelopes,
+        more,
+        total: None,
+        errors,
+    })
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for GmailPimBackend {
+impl<V: NetIo> PimMessageGet<V> for GmailPimConfig {
     /// The message in its raw form (`messages.get`), which must carry the
     /// label, by id else resolved as listed, Gmail ids naming messages
     /// account-wide; its flags from its system labels. With `seen`, its
     /// `UNREAD` label removed (`messages.modify`).
     async fn message_get(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         mailbox: &str,
         id: &str,
         seen: bool,
     ) -> Result<PimMessage> {
-        let session = self.session(io).await?;
         let format = GmailMessageFormat::Raw;
         let get = async |http, auth: &_, user: &_| {
             gmail_message_get(http, auth, user, id, format, &[]).await
@@ -745,7 +727,7 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for GmailPimBackend {
         };
 
         let held = |label: &str| message.label_ids.iter().any(|held| held == label);
-        if !held(mailbox) && !held(&self.resolve(io, mailbox).await?) {
+        if !held(mailbox) && !held(&resolve(io, session, mailbox).await?) {
             let text = format!("Message `{id}` not found in `{mailbox}`");
             return Err(PimError::new(PimErrorCode::MessageNotFound, text));
         }
@@ -758,7 +740,6 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for GmailPimBackend {
         let mut flags = flags(&message.label_ids);
 
         if seen {
-            let session = self.session(io).await?;
             let remove = [UNREAD.to_string()];
             let modify = async |http, auth: &_, user: &_| {
                 gmail_message_modify(http, auth, user, id, &[], &remove).await
@@ -772,68 +753,84 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMessageGet<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimSubmit<V> for GmailPimBackend {
-    /// Sends the message (`messages.send`) in the thread it answers,
-    /// Gmail filing it under `SENT`; its id kept for the copy.
-    async fn submit(&mut self, io: Io<V>, message: &[u8]) -> Result<()> {
+impl<V: NetIo> PimSubmit<V> for GmailPimConfig {
+    /// Sends the message (`messages.send`) in the thread it answers, Gmail
+    /// filing it under `SENT`; gives its id, which
+    /// [`PimMessageAdd::message_file`] labels in place of a copy.
+    async fn submit(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        params: &PimSubmitParams<'_>,
+    ) -> Result<PimSubmitOutput> {
         let sent = GmailMessage {
-            thread_id: self.thread(io, message).await?,
-            raw: Some(encode_raw(message)),
+            thread_id: thread(io, session, params.message).await?,
+            raw: Some(encode_raw(params.message)),
             ..Default::default()
         };
-        let session = self.session(io).await?;
         let send =
             async |http, auth: &_, user: &_| gmail_message_send(http, auth, user, &sent).await;
         let id = session.run(io, send).await.map_err(failed)?.id;
-        self.sent = Some((id, message.to_vec()));
-        Ok(())
+        Ok(PimSubmitOutput { id: Some(id) })
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimMessageAdd<V> for GmailPimBackend {
-    /// The message sent last, added again, takes the label, resolved as
-    /// listed, and `flags` in place of a second copy. Any other is inserted
-    /// (`messages.insert`) under the label and the labels of `flags`, dated
-    /// by its `Date:`, in the thread it answers. Gives the message's id.
+impl<V: NetIo> PimMessageAdd<V> for GmailPimConfig {
+    /// Inserts the message (`messages.insert`) under the label, resolved as
+    /// listed, and the labels of `flags`, dated by its `Date:`, in the
+    /// thread it answers. Gives the message's id.
     async fn message_add(
-        &mut self,
+        &self,
         io: Io<V>,
-        mailbox: &str,
-        message: &[u8],
-        flags: &[PimFlag],
-    ) -> Result<Option<String>> {
-        let sent = self.sent.take().filter(|(_, sent)| sent == message);
-        let label = self.resolve(io, mailbox).await?;
+        session: &mut GmailSession,
+        params: &PimMessageAddParams<'_>,
+    ) -> Result<PimMessageAdded> {
+        let (message, flags) = (params.message, params.flags);
+        let label = resolve(io, session, params.mailbox).await?;
         let iana = |iana| flags.iter().any(|flag| flag.iana == Some(iana));
 
-        let Some((id, _)) = sent else {
-            let mut label_ids = vec![label];
-            let marks = [
-                (!iana(PimFlagIana::Seen), UNREAD),
-                (iana(PimFlagIana::Flagged), STARRED),
-                (iana(PimFlagIana::Important), IMPORTANT),
-                (iana(PimFlagIana::Junk), SPAM),
-            ];
-            label_ids.extend(marks.iter().filter(|m| m.0).map(|m| m.1.to_string()));
-            let custom = flags.iter().filter(|flag| flag.iana.is_none());
-            label_ids.extend(custom.map(|flag| flag.raw.clone()));
+        let mut label_ids = vec![label];
+        let marks = [
+            (!iana(PimFlagIana::Seen), UNREAD),
+            (iana(PimFlagIana::Flagged), STARRED),
+            (iana(PimFlagIana::Important), IMPORTANT),
+            (iana(PimFlagIana::Junk), SPAM),
+        ];
+        label_ids.extend(marks.iter().filter(|m| m.0).map(|m| m.1.to_string()));
+        let custom = flags.iter().filter(|flag| flag.iana.is_none());
+        label_ids.extend(custom.map(|flag| flag.raw.clone()));
 
-            let inserted = GmailMessage {
-                thread_id: self.thread(io, message).await?,
-                raw: Some(encode_raw(message)),
-                label_ids,
-                ..Default::default()
-            };
-            let session = self.session(io).await?;
-            let source = Some(GmailInternalDateSource::DateHeader);
-            let insert = async |http, auth: &_, user: &_| {
-                gmail_message_insert(http, auth, user, &inserted, source, false).await
-            };
-            return Ok(Some(session.run(io, insert).await.map_err(failed)?.id));
+        let inserted = GmailMessage {
+            thread_id: thread(io, session, message).await?,
+            raw: Some(encode_raw(message)),
+            label_ids,
+            ..Default::default()
         };
+        let source = Some(GmailInternalDateSource::DateHeader);
+        let insert = async |http, auth: &_, user: &_| {
+            gmail_message_insert(http, auth, user, &inserted, source, false).await
+        };
+        let id = session.run(io, insert).await.map_err(failed)?.id;
+        Ok(PimMessageAdded { id: Some(id) })
+    }
+
+    /// The message [`PimSubmit::submit`] sent, by the id it gave, takes the
+    /// label, resolved as listed, and `flags` in place of a second copy
+    /// (`messages.modify`, none when no label changes). Without that id,
+    /// the message is added as [`Self::message_add`] does.
+    async fn message_file(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        params: &PimMessageFileParams<'_>,
+    ) -> Result<PimMessageAdded> {
+        let Some(id) = params.sent.id.as_deref() else {
+            return self.message_add(io, session, &params.add).await;
+        };
+        let label = resolve(io, session, params.add.mailbox).await?;
 
         let (mut add, mut remove) = (Vec::new(), Vec::new());
-        for flag in flags {
+        for flag in params.add.flags {
             match flag.iana {
                 Some(PimFlagIana::Seen) => remove.push(UNREAD.to_string()),
                 Some(PimFlagIana::Flagged) => add.push(STARRED.to_string()),
@@ -849,33 +846,35 @@ impl<V: NetIo + Yields<PimSecretGet>> PimMessageAdd<V> for GmailPimBackend {
         }
 
         if !add.is_empty() || !remove.is_empty() {
-            let session = self.session(io).await?;
             let modify = async |http, auth: &_, user: &_| {
-                gmail_message_modify(http, auth, user, &id, &add, &remove).await
+                gmail_message_modify(http, auth, user, id, &add, &remove).await
             };
             session.run(io, modify).await.map_err(failed)?;
         }
 
-        Ok(Some(id))
+        Ok(PimMessageAdded {
+            id: Some(id.to_string()),
+        })
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimFlagWrite<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimFlagWrite<V> for GmailPimConfig {
     /// Adds and removes the [`labels`] of `flags` on the messages of `ids`
     /// carrying the label, resolved as listed, as a batched `messages.get`
     /// tells, Gmail ids naming messages account-wide; then a batched
     /// `messages.modify`, none when no label changes. A message Gmail
     /// could not answer is an item error.
     async fn flag_write(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         mailbox: &str,
         ids: &[&str],
         flags: &[PimFlag],
         op: PimFlagOp,
     ) -> Result<PimFlagged> {
-        let label = self.resolve(io, mailbox).await?;
-        let (found, errors) = self.labelled(io, &label, ids).await?;
+        let label = resolve(io, session, mailbox).await?;
+        let (found, errors) = labelled(io, session, &label, ids).await?;
 
         let (add, remove) = labels(flags, op);
         if add.is_empty() && remove.is_empty() {
@@ -883,76 +882,83 @@ impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimFlagWrite<V> for GmailPimBacke
             return Ok(PimFlagged { count, errors });
         }
 
-        let done = self.modify(io, (found, errors), &add, &remove).await?;
+        let done = modify(io, session, (found, errors), &add, &remove).await?;
         let (count, errors) = (done.count, done.errors);
         Ok(PimFlagged { count, errors })
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageCopy<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimMessageCopy<V> for GmailPimConfig {
     /// Adds the label `to` on the messages of `ids` carrying the label
     /// `from`, both resolved as listed, Gmail labelling a message rather
     /// than copying it.
     async fn message_copy(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         from: &str,
         to: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDone> {
-        let from = self.resolve(io, from).await?;
-        let to = self.resolve(io, to).await?;
-        let found = self.labelled(io, &from, ids).await?;
-        self.modify(io, found, &[to], &[]).await
+        let from = resolve(io, session, from).await?;
+        let to = resolve(io, session, to).await?;
+        let found = labelled(io, session, &from, ids).await?;
+        modify(io, session, found, &[to], &[]).await
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageMove<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimMessageMove<V> for GmailPimConfig {
     /// Swaps the label `from` for `to` on the messages of `ids` carrying
     /// it, both resolved as listed; a move onto the same label changes
     /// nothing.
     async fn message_move(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         from: &str,
         to: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDone> {
-        let from = self.resolve(io, from).await?;
-        let to = self.resolve(io, to).await?;
-        let (found, errors) = self.labelled(io, &from, ids).await?;
+        let from = resolve(io, session, from).await?;
+        let to = resolve(io, session, to).await?;
+        let (found, errors) = labelled(io, session, &from, ids).await?;
         if from == to {
             let count = found.len();
             return Ok(PimMessagesDone { count, errors });
         }
 
-        self.modify(io, (found, errors), &[to], &[from]).await
+        modify(io, session, (found, errors), &[to], &[from]).await
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageTrash<V> for GmailPimBackend {
+impl<V: NetIo + TimeIo> PimMessageTrash<V> for GmailPimConfig {
     /// The `TRASH` label, when listed.
-    async fn mailbox_trash(&mut self, io: Io<V>) -> Result<Option<String>> {
-        let labels = self.labels(io).await?.into_iter();
+    async fn mailbox_trash(&self, io: Io<V>, session: &mut GmailSession) -> Result<Option<String>> {
+        let labels = label_list(io, session).await?.into_iter();
         let mut trash = labels.filter(|label| role(&label.id) == Some(PimMailboxRole::Trash));
         Ok(trash.next().map(|label| label.id))
     }
 
     /// The label resolved as listed.
-    async fn mailbox_resolve(&mut self, io: Io<V>, mailbox: &str) -> Result<String> {
-        self.resolve(io, mailbox).await
+    async fn mailbox_resolve(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        mailbox: &str,
+    ) -> Result<String> {
+        resolve(io, session, mailbox).await
     }
 
     /// Deletes for good (batched `messages.delete`) the messages of `ids`
     /// carrying the label.
     async fn message_expunge(
-        &mut self,
+        &self,
         io: Io<V>,
+        session: &mut GmailSession,
         mailbox: &str,
         ids: &[&str],
     ) -> Result<PimMessagesDeleted> {
-        let found = self.labelled(io, mailbox, ids).await?;
-        let session = self.session(io).await?;
+        let found = labelled(io, session, mailbox, ids).await?;
         let requests = found
             .0
             .iter()
@@ -960,7 +966,7 @@ impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageTrash<V> for GmailPimBa
             .map(|(index, id)| GmailBatchRequest::message_delete(index, &session.user_id, id));
         let requests = requests.collect::<core::result::Result<Vec<_>, _>>();
         let requests = requests.map_err(failed)?;
-        let done = self.write(io, found, &requests).await?;
+        let done = write(io, session, found, &requests).await?;
 
         Ok(PimMessagesDeleted {
             deletion: PimDeletion::Removed,
@@ -970,22 +976,19 @@ impl<V: NetIo + Yields<PimSecretGet> + TimeIo> PimMessageTrash<V> for GmailPimBa
     }
 }
 
-impl GmailPimBackend {
-    /// The vacation settings (`settings.getVacation`).
-    async fn vacation<V: NetIo + Yields<PimSecretGet>>(
-        &mut self,
-        io: Io<V>,
-    ) -> Result<GmailVacationSettings> {
-        let session = self.session(io).await?;
-        let get = async |http, auth: &_, user: &_| gmail_vacation_get(http, auth, user).await;
-        session.run(io, get).await.map_err(failed)
-    }
+/// The vacation settings (`settings.getVacation`).
+async fn vacation<V: NetIo>(
+    io: Io<V>,
+    session: &mut GmailSession,
+) -> Result<GmailVacationSettings> {
+    let get = async |http, auth: &_, user: &_| gmail_vacation_get(http, auth, user).await;
+    session.run(io, get).await.map_err(failed)
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimVacationGet<V> for GmailPimBackend {
+impl<V: NetIo> PimVacationGet<V> for GmailPimConfig {
     /// The auto-reply, its window read from epoch milliseconds into UTC.
-    async fn vacation_get(&mut self, io: Io<V>) -> Result<PimVacation> {
-        let settings = self.vacation(io).await?;
+    async fn vacation_get(&self, io: Io<V>, session: &mut GmailSession) -> Result<PimVacation> {
+        let settings = vacation(io, session).await?;
         let date = |value: String| {
             let millis = value.parse().ok().and_then(DateTime::from_timestamp_millis);
             millis.map(pim_vacation_date).unwrap_or(value)
@@ -1001,12 +1004,17 @@ impl<V: NetIo + Yields<PimSecretGet>> PimVacationGet<V> for GmailPimBackend {
     }
 }
 
-impl<V: NetIo + Yields<PimSecretGet>> PimVacationSet<V> for GmailPimBackend {
+impl<V: NetIo> PimVacationSet<V> for GmailPimConfig {
     /// Changes what `patch` names in the settings read first, as
     /// `settings.updateVacation` replaces them whole, then reads the
     /// auto-reply again.
-    async fn vacation_set(&mut self, io: Io<V>, patch: PimVacationPatch) -> Result<PimVacation> {
-        let mut settings = self.vacation(io).await?;
+    async fn vacation_set(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        patch: PimVacationPatch,
+    ) -> Result<PimVacation> {
+        let mut settings = vacation(io, session).await?;
         let millis = |date: DateTime<Utc>| date.timestamp_millis().to_string();
         if let Some(enabled) = patch.enabled {
             settings.enable_auto_reply = enabled;
@@ -1027,12 +1035,11 @@ impl<V: NetIo + Yields<PimSecretGet>> PimVacationSet<V> for GmailPimBackend {
             settings.response_body_html = html;
         }
 
-        let session = self.session(io).await?;
         let update = async |http, auth: &_, user: &_| {
             gmail_vacation_update(http, auth, user, settings).await
         };
         session.run(io, update).await.map_err(failed)?;
-        self.vacation_get(io).await
+        self.vacation_get(io, session).await
     }
 }
 
@@ -1176,10 +1183,10 @@ fn unanswered(err: GmailBatchResponseError) -> PimError {
     }
 }
 
-/// The code of what Gmail refused: a rate limit (429, or a 403 naming
-/// one) or the daily quota `rate-limited`, another 403
-/// `permission-denied`; the unauthenticated daily limit aside, which a
-/// missing token meets.
+/// The code of what Gmail refused: the token (401) `secret`, which the
+/// caller forgets; a rate limit (429, or a 403 naming one) or the daily
+/// quota `rate-limited`, another 403 `permission-denied`; the
+/// unauthenticated daily limit aside, which a missing token meets.
 fn refusal(err: &GmailApiError) -> Option<PimErrorCode> {
     let text = err.message.chars().filter(|c| c.is_alphanumeric());
     let text = String::from_iter(text.flat_map(char::to_lowercase));
@@ -1188,6 +1195,7 @@ fn refusal(err: &GmailApiError) -> Option<PimErrorCode> {
         err.has_reason("dailyLimitExceeded") || (named && !text.contains("unauthenticated"));
 
     match err.status {
+        401 => Some(PimErrorCode::Secret),
         _ if err.is_rate_limited() || daily => Some(PimErrorCode::RateLimited),
         403 => Some(PimErrorCode::PermissionDenied),
         _ => None,
@@ -1378,10 +1386,14 @@ mod tests {
     use io_pim::{
         mail::{
             flag::{PimFlag, PimFlagIana, PimFlagOp},
+            message::{
+                PimMessageAdd, PimMessageAddParams, PimMessageFileParams, PimSubmit,
+                PimSubmitOutput, PimSubmitParams,
+            },
             search::{PimSearchFilter, PimSearchText},
             vacation::PimVacationGet,
         },
-        secret::{PimSecretGet, PimSecretKey},
+        session::{PimSession, PimSessionOpen},
     };
     use secrecy::SecretString;
     use serde_json::json;
@@ -1394,15 +1406,14 @@ mod tests {
     vocab! {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
-            SecretGet(PimSecretGet),
         }
     }
 
     const IO: Io<Hand> = Io::new();
 
     /// Runs `coroutine` over [`Hand`], each connect answered `Handle(0)`,
-    /// each read the next of `reads`, each token asked `t`: its output and
-    /// what it wrote, with a line in angle brackets for each token asked.
+    /// each read the next of `reads`: its output and what it wrote, with a
+    /// line in angle brackets for each closing.
     fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
@@ -1431,11 +1442,8 @@ mod tests {
                     answer.filled(params.handle, chunk.len());
                 }
                 HandYield::Net(NetYield::Close(_)) => {
+                    written.extend_from_slice(b"<close>\r\n");
                     answer.reply(HandOutput::Net(NetOutput::Close(Ok(()))));
-                }
-                HandYield::SecretGet(PimSecretKey(key)) => {
-                    written.extend_from_slice(format!("<get {key}>\r\n").as_bytes());
-                    answer.reply(HandOutput::SecretGet(Ok(SecretString::from("t"))));
                 }
                 _ => panic!("a binding asks no other request"),
             }
@@ -1451,20 +1459,15 @@ mod tests {
         format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
     }
 
-    /// A backend over a kept session.
-    fn backend() -> GmailPimBackend {
+    /// A configuration, and a session lent to it.
+    fn backend() -> (GmailPimConfig, GmailSession) {
         let mut session = GmailSession::new(SecretString::from("Bearer t"));
         session.layer.probe = false;
         let config = GmailPimConfig {
-            token: PimSecretKey(0),
             user_id: String::from("me"),
             alpn: Vec::new(),
         };
-        GmailPimBackend {
-            config,
-            session: Some(session),
-            sent: None,
-        }
+        (config, session)
     }
 
     fn api(status: u16, message: &str, reason: &str) -> GmailApiError {
@@ -1478,29 +1481,140 @@ mod tests {
         GmailApiError::parse(status, body.to_string().as_bytes())
     }
 
-    /// A session opens on the token as a bearer credential, the owner and
-    /// the ALPN of the account, the token asked of the host, no request
-    /// sent, and is kept after.
+    /// Whether `written` holds the `Authorization` header `value`, the
+    /// case of the whole line ignored.
+    fn authorizes(written: &str, value: &str) -> bool {
+        let header = format!("authorization: {value}\r\n").to_ascii_lowercase();
+        written.to_ascii_lowercase().contains(&header)
+    }
+
+    /// The settings `settings.getVacation` answers, the auto-reply off.
+    fn vacation_off() -> Vec<u8> {
+        http("200 OK", &json!({ "enableAutoReply": false }).to_string())
+    }
+
+    /// A session opens on the token given in clear, sent as a bearer
+    /// credential, with the owner and the ALPN of the account, no request
+    /// sent.
     #[test]
-    fn a_session_opens_on_the_bearer_token_and_is_kept() {
-        use secrecy::ExposeSecret;
+    fn a_session_opens_on_the_token_as_a_bearer_credential() {
+        let (mut config, _) = backend();
+        config.user_id = String::from("a@x.org");
+        config.alpn = vec![String::from("http/1.1")];
 
-        let mut gmail = backend();
-        gmail.session = None;
-        gmail.config.user_id = String::from("a@x.org");
-        gmail.config.alpn = vec![String::from("http/1.1")];
-
-        let (session, written) = hand(&[], gmail.session(IO));
-        let session = session.unwrap();
-        assert_eq!("Bearer t", session.http_auth.expose_secret());
+        let secret = Some(SecretString::from("t"));
+        let (opened, written) = hand(&[], config.session_open(IO, secret));
+        let mut session = opened.unwrap();
+        assert!(written.is_empty(), "{written}");
         assert_eq!("a@x.org", session.user_id);
         assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
-        assert_eq!("<get 0>\r\n", written);
 
-        gmail.session.as_mut().unwrap().user_id = String::from("kept");
-        let (session, written) = hand(&[], gmail.session(IO));
-        assert_eq!("kept", session.unwrap().user_id);
-        assert!(written.is_empty());
+        let (got, written) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        assert!(got.is_ok());
+        assert!(written.contains("/users/a@x.org/settings/vacation "));
+        assert!(authorizes(&written, "Bearer t"), "{written}");
+    }
+
+    /// No secret given opens a session on an empty token, which Gmail
+    /// refuses at the first request.
+    #[test]
+    fn a_session_opens_without_a_secret_on_an_empty_token() {
+        let (config, _) = backend();
+        let (opened, _) = hand(&[], config.session_open(IO, None));
+        let mut session = opened.unwrap();
+        let (_, written) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        assert!(authorizes(&written, "Bearer "), "{written}");
+    }
+
+    /// A token Gmail refuses (HTTP 401) fails the request coded `secret`,
+    /// so that the caller forgets it.
+    #[test]
+    fn a_request_refused_with_401_is_coded_secret() {
+        let body = json!({ "error": { "code": 401, "message": "Invalid Credentials" } });
+        let (config, mut session) = backend();
+        let response = http("401 Unauthorized", &body.to_string());
+        let (got, _) = hand(&[response], config.vacation_get(IO, &mut session));
+        match got {
+            Ok(_) => panic!("expected a refusal"),
+            Err(err) => assert_eq!("secret", err.code.name()),
+        }
+    }
+
+    /// Closing a session closes the connections its HTTP layer holds.
+    #[test]
+    fn a_session_closes_its_connections() {
+        let (config, mut session) = backend();
+        let (got, _) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        assert!(got.is_ok());
+        assert_eq!(vec![Handle(0)], session.handles());
+        let (closed, written) = hand(&[], config.session_close(IO, session));
+        assert!(closed.is_ok());
+        assert_eq!("<close>\r\n", written);
+    }
+
+    /// The labels `labels.list` answers: `SENT` and `Label_1` named
+    /// `Work`.
+    fn label_list() -> Vec<u8> {
+        let labels = json!({
+            "labels": [
+                { "id": "SENT", "name": "SENT" },
+                { "id": "Label_1", "name": "Work" },
+            ],
+        });
+        http("200 OK", &labels.to_string())
+    }
+
+    /// A message submitted gives its id, and its copy filed under a label
+    /// labels it, with its flags, rather than inserting a second copy.
+    #[test]
+    fn a_submitted_message_is_filed_by_labelling_it() {
+        let (config, mut session) = backend();
+        let message = b"Subject: Hi\r\n\r\nHello\r\n".as_slice();
+
+        let submit = PimSubmitParams { message };
+        let sent = http("200 OK", &json!({ "id": "s1" }).to_string());
+        let (sent, written) = hand(&[sent], config.submit(IO, &mut session, &submit));
+        let sent = sent.unwrap();
+        assert_eq!(Some("s1"), sent.id.as_deref());
+        assert!(written.starts_with("POST /gmail/v1/users/me/messages/send "));
+
+        let flags = [
+            PimFlag::from_iana(PimFlagIana::Seen),
+            PimFlag::from_iana(PimFlagIana::Flagged),
+        ];
+        let add = PimMessageAddParams {
+            mailbox: "Work",
+            message,
+            flags: &flags,
+        };
+        let file = PimMessageFileParams { add, sent: &sent };
+        let modified = http("200 OK", &json!({ "id": "s1" }).to_string());
+        let reads = [label_list(), modified];
+        let (filed, written) = hand(&reads, config.message_file(IO, &mut session, &file));
+        assert_eq!(Some("s1"), filed.unwrap().id.as_deref());
+        assert!(written.contains("POST /gmail/v1/users/me/messages/s1/modify "));
+        assert!(written.contains(r#""addLabelIds":["STARRED","Label_1"]"#));
+        assert!(written.contains(r#""removeLabelIds":["UNREAD"]"#));
+    }
+
+    /// The copy of a message whose submission named no id is inserted, as
+    /// an addition is.
+    #[test]
+    fn a_copy_without_a_sent_id_is_inserted() {
+        let (config, mut session) = backend();
+        let add = PimMessageAddParams {
+            mailbox: "SENT",
+            message: b"Subject: Hi\r\n\r\nHello\r\n",
+            flags: &[],
+        };
+        let sent = PimSubmitOutput::default();
+        let file = PimMessageFileParams { add, sent: &sent };
+        let inserted = http("200 OK", &json!({ "id": "c1" }).to_string());
+        let reads = [label_list(), inserted];
+        let (filed, written) = hand(&reads, config.message_file(IO, &mut session, &file));
+        assert_eq!(Some("c1"), filed.unwrap().id.as_deref());
+        assert!(written.contains("POST /gmail/v1/users/me/messages?"));
+        assert!(!written.contains("/modify "));
     }
 
     /// The window reads epoch milliseconds into UTC, any other value kept
@@ -1514,8 +1628,8 @@ mod tests {
             "endTime": "soon",
         });
         let response = http("200 OK", &settings.to_string());
-        let mut backend = backend();
-        let (got, written) = hand(&[response], backend.vacation_get(IO));
+        let (config, mut session) = backend();
+        let (got, written) = hand(&[response], config.vacation_get(IO, &mut session));
         assert!(written.starts_with("GET /gmail/v1/users/me/settings/vacation "));
         let Ok(got) = got else {
             panic!("the vacation was not read");
@@ -1530,9 +1644,9 @@ mod tests {
     fn a_refused_request_is_coded_by_gmail_refusal() {
         let code = |status: &str, message: &str, reason: &str| {
             let body = json!({ "error": { "message": message, "errors": [{ "reason": reason }] } });
-            let mut backend = backend();
+            let (config, mut session) = backend();
             let response = http(status, &body.to_string());
-            match hand(&[response], backend.vacation_get(IO)).0 {
+            match hand(&[response], config.vacation_get(IO, &mut session)).0 {
                 Ok(_) => panic!("expected a refusal"),
                 Err(err) => err.code.name(),
             }
@@ -1547,7 +1661,8 @@ mod tests {
     }
 
     /// A daily limit is a rate limit by reason or by text, except the
-    /// unauthenticated one a missing token meets.
+    /// unauthenticated one a missing token meets; a refused token is
+    /// `secret`.
     #[test]
     fn a_refusal_codes_rate_limits_daily_limits_and_403() {
         let code = |err: GmailApiError| refusal(&err).map(PimErrorCode::name);
@@ -1561,6 +1676,10 @@ mod tests {
         let unauthenticated = api(403, "Daily Limit for Unauthenticated Use Exceeded", "x");
         assert_eq!(Some("permission-denied"), code(unauthenticated));
         assert_eq!(None, code(api(500, "Boom", "backendError")));
+        assert_eq!(
+            Some("secret"),
+            code(api(401, "Invalid Credentials", "authError"))
+        );
     }
 
     #[test]
@@ -1578,6 +1697,7 @@ mod tests {
         assert_eq!("message-not-found", code(400, "Invalid id value").0);
         assert_eq!("backend", code(400, "Invalid id").0);
         assert_eq!("permission-denied", code(403, "No").0);
+        assert_eq!("secret", code(401, "Invalid Credentials").0);
 
         let err = unanswered(GmailBatchResponseError::Missing);
         let text = "Gmail batch answer holds no response for this call";

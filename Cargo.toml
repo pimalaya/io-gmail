@@ -88,11 +88,11 @@ url = { version = "2.5", default-features = false, features = ["serde"], optiona
 io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
 io-env-std = { git = "https://github.com/pimalaya/io-env-std", branch = "master" }
 io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
-io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+io-http.path = "../io-http"
 io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
 io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
-io-pim.git = "https://github.com/pimalaya/io-pim"
+io-pim.path = "../io-pim"
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }

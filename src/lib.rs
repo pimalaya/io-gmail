@@ -38,7 +38,7 @@
 //!    from command to command. The crate builds no connection and picks
 //!    no TLS provider: the catalogue's net module connects.
 //! 3. **PIM** ([`pim`], `pim` feature, `no_std`): Gmail as a backend of
-//!    io-pim's contract, [`GmailPimBackend`](pim::GmailPimBackend).
+//!    io-pim's contract, [`GmailPimConfig`](pim::GmailPimConfig).
 //!
 //! ## Commands
 //!
