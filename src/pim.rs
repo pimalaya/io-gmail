@@ -34,7 +34,10 @@ use io_pim::{
     error::{PimError, PimErrorCode, Result, pim_text_sanitize},
     mail::{
         envelope::{PimAddress, PimEnvelope, PimEnvelopeList, PimEnvelopeListParams, PimEnvelopes},
-        flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
+        flag::{
+            PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagWriteParams, PimFlagged,
+            pim_flag_spellings, pim_flags,
+        },
         header::{pim_date, pim_message_id, pim_message_ids},
         mailbox::{
             PimMailbox, PimMailboxCreate, PimMailboxCreateParams, PimMailboxCreated,
@@ -45,9 +48,9 @@ use io_pim::{
         },
         message::{
             PimDeletion, PimMessage, PimMessageAdd, PimMessageAddParams, PimMessageAdded,
-            PimMessageCopy, PimMessageFileParams, PimMessageGet, PimMessageMove, PimMessageTrash,
-            PimMessagesDeleted, PimMessagesDone, PimSubmit, PimSubmitOutput, PimSubmitParams,
-            pim_message_missing,
+            PimMessageCopy, PimMessageCopyParams, PimMessageFileParams, PimMessageGet,
+            PimMessageGetParams, PimMessageMove, PimMessageTrash, PimMessagesDeleted,
+            PimMessagesDone, PimSubmit, PimSubmitOutput, PimSubmitParams, pim_message_missing,
         },
         search::{
             PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
@@ -721,10 +724,9 @@ impl<V: NetIo> PimMessageGet<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        mailbox: &str,
-        id: &str,
-        seen: bool,
+        params: &PimMessageGetParams<'_>,
     ) -> Result<PimMessage> {
+        let PimMessageGetParams { mailbox, id, seen } = *params;
         let format = GmailMessageFormat::Raw;
         let get = async |http, auth: &_, user: &_| {
             gmail_message_get(http, auth, user, id, format, &[]).await
@@ -876,28 +878,40 @@ impl<V: NetIo + TimeIo> PimFlagWrite<V> for GmailPimConfig {
     /// carrying the label, resolved as listed, as a batched `messages.get`
     /// tells, Gmail ids naming messages account-wide; then a batched
     /// `messages.modify`, none when no label changes. A message Gmail
-    /// could not answer is an item error.
+    /// could not answer is an item error. Each flag is spelled as given.
     async fn flag_write(
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        mailbox: &str,
-        ids: &[&str],
-        flags: &[PimFlag],
-        op: PimFlagOp,
+        params: &PimFlagWriteParams<'_>,
     ) -> Result<PimFlagged> {
+        let PimFlagWriteParams {
+            mailbox,
+            ids,
+            flags,
+            op,
+        } = *params;
         let label = resolve(io, session, mailbox).await?;
         let (found, errors) = labelled(io, session, &label, ids).await?;
 
+        let spellings = pim_flag_spellings(flags);
         let (add, remove) = labels(flags, op);
         if add.is_empty() && remove.is_empty() {
             let count = found.len();
-            return Ok(PimFlagged { count, errors });
+            return Ok(PimFlagged {
+                count,
+                errors,
+                spellings,
+            });
         }
 
         let done = modify(io, session, (found, errors), &add, &remove).await?;
         let (count, errors) = (done.count, done.errors);
-        Ok(PimFlagged { count, errors })
+        Ok(PimFlagged {
+            count,
+            errors,
+            spellings,
+        })
     }
 }
 
@@ -909,10 +923,9 @@ impl<V: NetIo + TimeIo> PimMessageCopy<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        from: &str,
-        to: &str,
-        ids: &[&str],
+        params: &PimMessageCopyParams<'_>,
     ) -> Result<PimMessagesDone> {
+        let PimMessageCopyParams { from, to, ids } = *params;
         let from = resolve(io, session, from).await?;
         let to = resolve(io, session, to).await?;
         let found = labelled(io, session, &from, ids).await?;
@@ -928,10 +941,9 @@ impl<V: NetIo + TimeIo> PimMessageMove<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        from: &str,
-        to: &str,
-        ids: &[&str],
+        params: &PimMessageCopyParams<'_>,
     ) -> Result<PimMessagesDone> {
+        let PimMessageCopyParams { from, to, ids } = *params;
         let from = resolve(io, session, from).await?;
         let to = resolve(io, session, to).await?;
         let (found, errors) = labelled(io, session, &from, ids).await?;
