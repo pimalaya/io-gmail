@@ -53,11 +53,12 @@ use io_pim::{
             PimMessagesDone, PimSubmit, PimSubmitOutput, PimSubmitParams, pim_message_missing,
         },
         search::{
-            PimEnvelopeSearch, PimSearch, PimSearchFilter, PimSearchText, pim_envelopes_sort,
-            pim_search_unsupported,
+            PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearchFilter, PimSearchText,
+            pim_envelopes_sort, pim_search_unsupported,
         },
         vacation::{
-            PimVacation, PimVacationGet, PimVacationPatch, PimVacationSet, pim_vacation_date,
+            PimVacation, PimVacationGet, PimVacationGetParams, PimVacationSet,
+            PimVacationSetParams, pim_vacation_date,
         },
     },
     session::{PimBackend, PimSession, PimSessionOpen},
@@ -632,12 +633,15 @@ impl<V: NetIo + TimeIo> PimEnvelopeSearch<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        mailbox: &str,
-        search: &PimSearch<'_>,
-        page: u32,
-        size: Option<u32>,
-        _attachment: bool,
+        params: &PimEnvelopeSearchParams<'_>,
     ) -> Result<PimEnvelopes> {
+        let PimEnvelopeSearchParams {
+            mailbox,
+            search,
+            page,
+            size,
+            ..
+        } = *params;
         let label = resolve(io, session, mailbox).await?;
         let q = search.filter.map(gmail_q).transpose()?;
         let mut listed = envelopes(io, session, &label, q.as_deref(), page, size).await?;
@@ -1012,7 +1016,12 @@ async fn vacation<V: NetIo>(
 
 impl<V: NetIo> PimVacationGet<V> for GmailPimConfig {
     /// The auto-reply, its window read from epoch milliseconds into UTC.
-    async fn vacation_get(&self, io: Io<V>, session: &mut GmailSession) -> Result<PimVacation> {
+    async fn vacation_get(
+        &self,
+        io: Io<V>,
+        session: &mut GmailSession,
+        _params: &PimVacationGetParams,
+    ) -> Result<PimVacation> {
         let settings = vacation(io, session).await?;
         let date = |value: String| {
             let millis = value.parse().ok().and_then(DateTime::from_timestamp_millis);
@@ -1030,15 +1039,16 @@ impl<V: NetIo> PimVacationGet<V> for GmailPimConfig {
 }
 
 impl<V: NetIo> PimVacationSet<V> for GmailPimConfig {
-    /// Changes what `patch` names in the settings read first, as
+    /// Changes what the patch names in the settings read first, as
     /// `settings.updateVacation` replaces them whole, then reads the
     /// auto-reply again.
     async fn vacation_set(
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        patch: PimVacationPatch,
+        params: &PimVacationSetParams<'_>,
     ) -> Result<PimVacation> {
+        let patch = params.patch;
         let mut settings = vacation(io, session).await?;
         let millis = |date: DateTime<Utc>| date.timestamp_millis().to_string();
         if let Some(enabled) = patch.enabled {
@@ -1050,21 +1060,21 @@ impl<V: NetIo> PimVacationSet<V> for GmailPimConfig {
         if let Some(end) = patch.end {
             settings.end_time = end.map(millis);
         }
-        if let Some(subject) = patch.subject {
-            settings.response_subject = subject;
+        if let Some(subject) = &patch.subject {
+            settings.response_subject = subject.clone();
         }
-        if let Some(text) = patch.text {
-            settings.response_body_plain_text = text;
+        if let Some(text) = &patch.text {
+            settings.response_body_plain_text = text.clone();
         }
-        if let Some(html) = patch.html {
-            settings.response_body_html = html;
+        if let Some(html) = &patch.html {
+            settings.response_body_html = html.clone();
         }
 
         let update = async |http, auth: &_, user: &_| {
             gmail_vacation_update(http, auth, user, settings).await
         };
         session.run(io, update).await.map_err(failed)?;
-        self.vacation_get(io, session).await
+        self.vacation_get(io, session, &PimVacationGetParams).await
     }
 }
 
@@ -1416,7 +1426,7 @@ mod tests {
                 PimSubmitOutput, PimSubmitParams,
             },
             search::{PimSearchFilter, PimSearchText},
-            vacation::PimVacationGet,
+            vacation::{PimVacationGet, PimVacationGetParams},
         },
         session::{PimSession, PimSessionOpen},
     };
@@ -1534,7 +1544,10 @@ mod tests {
         assert_eq!("a@x.org", session.user_id);
         assert_eq!(vec![String::from("http/1.1")], session.layer.alpn);
 
-        let (got, written) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        let (got, written) = hand(
+            &[vacation_off()],
+            config.vacation_get(IO, &mut session, &PimVacationGetParams),
+        );
         assert!(got.is_ok());
         assert!(written.contains("/users/a@x.org/settings/vacation "));
         assert!(authorizes(&written, "Bearer t"), "{written}");
@@ -1547,7 +1560,10 @@ mod tests {
         let (config, _) = backend();
         let (opened, _) = hand(&[], config.session_open(IO, None));
         let mut session = opened.unwrap();
-        let (_, written) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        let (_, written) = hand(
+            &[vacation_off()],
+            config.vacation_get(IO, &mut session, &PimVacationGetParams),
+        );
         assert!(authorizes(&written, "Bearer "), "{written}");
     }
 
@@ -1558,7 +1574,10 @@ mod tests {
         let body = json!({ "error": { "code": 401, "message": "Invalid Credentials" } });
         let (config, mut session) = backend();
         let response = http("401 Unauthorized", &body.to_string());
-        let (got, _) = hand(&[response], config.vacation_get(IO, &mut session));
+        let (got, _) = hand(
+            &[response],
+            config.vacation_get(IO, &mut session, &PimVacationGetParams),
+        );
         match got {
             Ok(_) => panic!("expected a refusal"),
             Err(err) => assert_eq!("secret", err.code.name()),
@@ -1569,7 +1588,10 @@ mod tests {
     #[test]
     fn a_session_closes_its_connections() {
         let (config, mut session) = backend();
-        let (got, _) = hand(&[vacation_off()], config.vacation_get(IO, &mut session));
+        let (got, _) = hand(
+            &[vacation_off()],
+            config.vacation_get(IO, &mut session, &PimVacationGetParams),
+        );
         assert!(got.is_ok());
         assert_eq!(vec![Handle(0)], session.handles());
         let (closed, written) = hand(&[], config.session_close(IO, session));
@@ -1654,7 +1676,10 @@ mod tests {
         });
         let response = http("200 OK", &settings.to_string());
         let (config, mut session) = backend();
-        let (got, written) = hand(&[response], config.vacation_get(IO, &mut session));
+        let (got, written) = hand(
+            &[response],
+            config.vacation_get(IO, &mut session, &PimVacationGetParams),
+        );
         assert!(written.starts_with("GET /gmail/v1/users/me/settings/vacation "));
         let Ok(got) = got else {
             panic!("the vacation was not read");
@@ -1671,7 +1696,12 @@ mod tests {
             let body = json!({ "error": { "message": message, "errors": [{ "reason": reason }] } });
             let (config, mut session) = backend();
             let response = http(status, &body.to_string());
-            match hand(&[response], config.vacation_get(IO, &mut session)).0 {
+            match hand(
+                &[response],
+                config.vacation_get(IO, &mut session, &PimVacationGetParams),
+            )
+            .0
+            {
                 Ok(_) => panic!("expected a refusal"),
                 Err(err) => err.code.name(),
             }
