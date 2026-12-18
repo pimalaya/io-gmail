@@ -25,7 +25,7 @@ use alloc::{
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use io_free::{buffer::Handle, io::Io};
-use io_net::NetIo;
+use io_net::{NetIo, connect::NetProfile};
 use io_pim::{
     capability::{
         PimCapabilities, PimCapability as C, PimSearchOption as O,
@@ -136,6 +136,11 @@ pub struct GmailPimConfig {
     pub user_id: String,
     /// The protocols an `https` connection offers through ALPN.
     pub alpn: Vec<String>,
+    /// The network settings (TLS, proxy) every request connects with, as
+    /// the application numbers them in its net module: the session opened
+    /// carries it ([`GmailSession::profile`]), so every request of every
+    /// capability connects with it.
+    pub profile: NetProfile,
 }
 
 /// Every label (`labels.list`), in Gmail's order.
@@ -350,6 +355,7 @@ impl<V: NetIo> PimSessionOpen<V> for GmailPimConfig {
         let mut session = GmailSession::new(SecretString::from(auth));
         session.user_id = self.user_id.clone();
         session.layer.alpn = self.alpn.clone();
+        session.profile = self.profile;
         Ok(session)
     }
 
@@ -1450,11 +1456,22 @@ mod tests {
     /// each read the next of `reads`: its output and what it wrote, with a
     /// line in angle brackets for each closing.
     fn hand<F: Future>(reads: &[Vec<u8>], coroutine: F) -> (F::Output, String) {
+        let (output, written, _) = hand_connects(reads, coroutine);
+        (output, written)
+    }
+
+    /// Runs `coroutine` as [`hand`] does: its output, what it wrote and
+    /// the profile of each connect it asked.
+    fn hand_connects<F: Future>(
+        reads: &[Vec<u8>],
+        coroutine: F,
+    ) -> (F::Output, String, Vec<NetProfile>) {
         let coroutine = pin!(coroutine);
         let mut buffer = ReadBuffer::new(1024, 64 * 1024);
         let mut pump = Pump::<Hand, _, _>::new(coroutine, &mut buffer);
         let mut reads = VecDeque::from_iter(reads.iter());
         let mut written = Vec::new();
+        let mut connects = Vec::new();
 
         let output = loop {
             let (request, mut answer) = match pump.resume() {
@@ -1463,7 +1480,8 @@ mod tests {
             };
 
             match request {
-                HandYield::Net(NetYield::Connect(_)) => {
+                HandYield::Net(NetYield::Connect(to)) => {
+                    connects.push(to.profile);
                     answer.reply(HandOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
                 }
                 HandYield::Net(NetYield::Write(params)) => {
@@ -1485,7 +1503,7 @@ mod tests {
         };
 
         assert!(reads.is_empty(), "{} reads never asked", reads.len());
-        (output, String::from_utf8(written).unwrap())
+        (output, String::from_utf8(written).unwrap(), connects)
     }
 
     /// An HTTP response of `status` carrying `body`.
@@ -1501,6 +1519,7 @@ mod tests {
         let config = GmailPimConfig {
             user_id: String::from("me"),
             alpn: Vec::new(),
+            profile: NetProfile::default(),
         };
         (config, session)
     }
@@ -1551,6 +1570,24 @@ mod tests {
         assert!(got.is_ok());
         assert!(written.contains("/users/a@x.org/settings/vacation "));
         assert!(authorizes(&written, "Bearer t"), "{written}");
+    }
+
+    /// Every request on the session opened connects with the profile of
+    /// the configuration.
+    #[test]
+    fn a_session_connects_with_the_profile_of_the_configuration() {
+        let (mut config, _) = backend();
+        config.profile = NetProfile(7);
+
+        let secret = Some(SecretString::from("t"));
+        let (opened, _, connects) = hand_connects(&[], config.session_open(IO, secret));
+        let mut session = opened.unwrap();
+        assert!(connects.is_empty());
+
+        let run = config.vacation_get(IO, &mut session, &PimVacationGetParams);
+        let (got, _, connects) = hand_connects(&[vacation_off()], run);
+        assert!(got.is_ok());
+        assert_eq!([NetProfile(7)], connects.as_slice());
     }
 
     /// No secret given opens a session on an empty token, which Gmail
