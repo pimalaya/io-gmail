@@ -37,7 +37,9 @@ use io_pim::{
         flag::{PimFlag, PimFlagIana, PimFlagOp, PimFlagWrite, PimFlagged, pim_flags},
         header::{pim_date, pim_message_id, pim_message_ids},
         mailbox::{
-            PimMailbox, PimMailboxCreate, PimMailboxDelete, PimMailboxList, PimMailboxRename,
+            PimMailbox, PimMailboxCreate, PimMailboxCreateParams, PimMailboxCreated,
+            PimMailboxDelete, PimMailboxDeleteParams, PimMailboxDeleted, PimMailboxList,
+            PimMailboxListParams, PimMailboxRename, PimMailboxRenameParams, PimMailboxRenamed,
             PimMailboxRole, PimMailboxes, pim_mailbox_duplicate, pim_mailbox_level,
             pim_mailbox_resolve,
         },
@@ -454,8 +456,9 @@ impl<V: NetIo> PimMailboxList<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        counts: bool,
+        params: &PimMailboxListParams<'_>,
     ) -> Result<PimMailboxes> {
+        let counts = params.counts;
         let labels = label_list(io, session).await?;
         let (mut mailboxes, mut errors) = (Vec::new(), Vec::new());
 
@@ -479,7 +482,11 @@ impl<V: NetIo> PimMailboxList<V> for GmailPimConfig {
             }
         }
 
-        Ok(PimMailboxes { mailboxes, errors })
+        Ok(PimMailboxes {
+            mailboxes,
+            errors,
+            aliases: Vec::new(),
+        })
     }
 }
 
@@ -491,9 +498,9 @@ impl<V: NetIo> PimMailboxCreate<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        name: &str,
-        parent: Option<&str>,
-    ) -> Result<(Option<String>, String)> {
+        params: &PimMailboxCreateParams<'_>,
+    ) -> Result<PimMailboxCreated> {
+        let PimMailboxCreateParams { name, parent } = *params;
         let parent = match parent {
             Some(parent) => Some(resolve(io, session, parent).await?),
             None => None,
@@ -518,7 +525,10 @@ impl<V: NetIo> PimMailboxCreate<V> for GmailPimConfig {
             async |http, auth: &_, user: &_| gmail_label_create(http, auth, user, &label).await;
 
         match session.run(io, create).await {
-            Ok(created) => Ok((Some(created.id), name.to_string())),
+            Ok(created) => Ok(PimMailboxCreated {
+                id: Some(created.id),
+                name: name.to_string(),
+            }),
             Err(err) if err.api().is_some_and(|api| api.status == 409) => {
                 Err(pim_mailbox_duplicate(&label.name, Some(&err)))
             }
@@ -535,9 +545,9 @@ impl<V: NetIo> PimMailboxRename<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        mailbox: &str,
-        name: &str,
-    ) -> Result<(Option<String>, String)> {
+        params: &PimMailboxRenameParams<'_>,
+    ) -> Result<PimMailboxRenamed> {
+        let PimMailboxRenameParams { mailbox, name } = *params;
         let id = resolve(io, session, mailbox).await?;
         pim_mailbox_level(name, '/')?;
 
@@ -567,7 +577,10 @@ impl<V: NetIo> PimMailboxRename<V> for GmailPimConfig {
             session.run(io, patch).await.map_err(failed)?;
         }
 
-        Ok((Some(id), name.to_string()))
+        Ok(PimMailboxRenamed {
+            id: Some(id),
+            name: name.to_string(),
+        })
     }
 }
 
@@ -578,13 +591,13 @@ impl<V: NetIo> PimMailboxDelete<V> for GmailPimConfig {
         &self,
         io: Io<V>,
         session: &mut GmailSession,
-        mailbox: &str,
-    ) -> Result<String> {
-        let id = resolve(io, session, mailbox).await?;
+        params: &PimMailboxDeleteParams<'_>,
+    ) -> Result<PimMailboxDeleted> {
+        let id = resolve(io, session, params.mailbox).await?;
         let delete =
             async |http, auth: &_, user: &_| gmail_label_delete(http, auth, user, &id).await;
         session.run(io, delete).await.map_err(failed)?;
-        Ok(id)
+        Ok(PimMailboxDeleted { id })
     }
 }
 
