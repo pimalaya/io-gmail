@@ -53,8 +53,8 @@ use io_pim::{
             PimMessagesDone, PimSubmit, PimSubmitOutput, PimSubmitParams, pim_message_missing,
         },
         search::{
-            PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearchFilter, PimSearchText,
-            pim_envelopes_sort, pim_search_unsupported,
+            PimEnvelopeSearch, PimEnvelopeSearchParams, PimSearchDay, PimSearchFilter,
+            PimSearchText, pim_envelopes_sort, pim_search_unsupported,
         },
         vacation::{
             PimVacation, PimVacationGet, PimVacationGetParams, PimVacationSet,
@@ -1279,15 +1279,19 @@ fn q(filter: &PimSearchFilter, negated: bool) -> Result<String> {
         Q::Or(left, right) if negated => format!("{} {}", q(left, true)?, q(right, true)?),
         Q::Or(left, right) => any_of(&q(left, false)?, &q(right, false)?),
         Q::Not(inner) => q(inner, !negated)?,
-        Q::Date(date) => {
+        Q::Date(PimSearchDay { day: date, .. }) => {
             let (since, end) = (since_q(*date), day_start(next_day(*date)));
             match negated {
                 true => format!("{{-after:{since} -before:{end}}}"),
                 false => format!("after:{since} before:{end}"),
             }
         }
-        Q::AfterDate(date) => format!("{not}after:{}", since_q(next_day(*date))),
-        Q::BeforeDate(date) => format!("{not}before:{}", day_start(*date)),
+        Q::AfterDate(PimSearchDay { day: date, .. }) => {
+            format!("{not}after:{}", since_q(next_day(*date)))
+        }
+        Q::BeforeDate(PimSearchDay { day: date, .. }) => {
+            format!("{not}before:{}", day_start(*date))
+        }
         Q::AfterInstant(instant) => format!("{not}after:{}", instant.timestamp()),
         Q::BeforeInstant(instant) => format!("{not}before:{}", instant.timestamp()),
         Q::From(pattern) => format!("{not}from:{}", text_q(filter, pattern)?),
@@ -1431,7 +1435,7 @@ mod tests {
                 PimMessageAdd, PimMessageAddParams, PimMessageFileParams, PimSubmit,
                 PimSubmitOutput, PimSubmitParams,
             },
-            search::{PimSearchFilter, PimSearchText},
+            search::{PimSearchDay, PimSearchFilter, PimSearchText},
             vacation::{PimVacationGet, PimVacationGetParams},
         },
         session::{PimSession, PimSessionOpen},
@@ -1856,8 +1860,13 @@ mod tests {
         }
     }
 
-    fn day() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 11, 24).unwrap()
+    fn day() -> PimSearchDay {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        PimSearchDay {
+            day,
+            start: 0,
+            end: 0,
+        }
     }
 
     /// A `-` only prefixes a leaf, De Morgan expanding the rest; a day
@@ -1929,7 +1938,12 @@ mod tests {
     #[test]
     #[should_panic]
     fn a_date_on_the_last_day_of_the_calendar_panics() {
-        let _ = gmail_q(&PimSearchFilter::Date(NaiveDate::MAX));
+        let day = PimSearchDay {
+            day: NaiveDate::MAX,
+            start: 0,
+            end: 0,
+        };
+        let _ = gmail_q(&PimSearchFilter::Date(day));
     }
 
     #[test]
