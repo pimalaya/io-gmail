@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: Made `submit` give the id of the message sent (`PimSubmitOutput::id`), and `message_file` label that message by the id (`messages.modify`) in place of a second copy, where the backend kept the last message sent and compared its bytes with the next addition; without an id the copy is inserted.
 - **BREAKING**: Coded a request Gmail refuses with 401 `secret` (`PimErrorCode::Secret`), so that the caller forgets the token, where it was `backend`.
 - **BREAKING**: Built the binding on io-pim's `Send` capability traits: every future of the binding is `Send`, a caller bounding on the local variants (`PimMailboxListLocal` and the like) getting them for free.
+- Changed the `pim` envelope search to read the day of io-pim's `PimSearchDay`, which replaced `NaiveDate` in `PimSearchFilter::Date`, `AfterDate` and `BeforeDate`; the server search is unchanged.
 
 ### Added
 
