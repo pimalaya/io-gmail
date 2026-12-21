@@ -25,6 +25,8 @@
 use core::pin::pin;
 
 use alloc::string::String;
+#[cfg(feature = "pim")]
+use alloc::vec::Vec;
 
 use io_free::{
     buffer::ReadBufferNone,
@@ -103,6 +105,10 @@ pub struct GmailSession {
     /// The network settings (TLS, proxy) every request connects with, as
     /// the application numbers them in its net module.
     pub profile: NetProfile,
+    /// The labels io-pim's contract maps names and roles through, listed
+    /// once and kept until a label is written.
+    #[cfg(feature = "pim")]
+    pub(crate) labels: Option<Vec<GmailLabel>>,
 }
 
 impl GmailSession {
@@ -114,6 +120,8 @@ impl GmailSession {
             http_auth,
             user_id: String::from("me"),
             profile: NetProfile::default(),
+            #[cfg(feature = "pim")]
+            labels: None,
         }
     }
 
@@ -143,6 +151,7 @@ impl GmailSession {
             http_auth,
             user_id,
             profile,
+            ..
         } = self;
 
         let inner = pin!(f(Io::new(), http_auth, user_id));

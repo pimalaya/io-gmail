@@ -148,10 +148,21 @@ async fn label_list<V: NetIo>(io: Io<V>, session: &mut GmailSession) -> Result<V
     Ok(session.run(io, list).await.map_err(failed)?.labels)
 }
 
-/// The id of the label `mailbox` names by id, else by name, else by role;
-/// several names or roles are refused, and none is `mailbox-not-found`.
+/// The labels the session keeps, listed when it keeps none: a label made
+/// elsewhere since is not among them. A label written here empties them.
+async fn labels_kept<V: NetIo>(io: Io<V>, session: &mut GmailSession) -> Result<&[GmailLabel]> {
+    if session.labels.is_none() {
+        session.labels = Some(label_list(io, session).await?);
+    }
+
+    Ok(session.labels.as_deref().unwrap_or_default())
+}
+
+/// The id of the label `mailbox` names by id, else by name, else by role,
+/// among those the session keeps; several names or roles are refused, and
+/// none is `mailbox-not-found`.
 async fn resolve<V: NetIo>(io: Io<V>, session: &mut GmailSession, mailbox: &str) -> Result<String> {
-    let labels = label_list(io, session).await?;
+    let labels = labels_kept(io, session).await?;
     let listed = labels
         .iter()
         .map(|l| (l.id.as_str(), Some(l.name.as_str()), role(&l.id)));
@@ -521,6 +532,7 @@ impl<V: NetIo> PimMailboxCreate<V> for GmailPimConfig {
         };
         let create =
             async |http, auth: &_, user: &_| gmail_label_create(http, auth, user, &label).await;
+        session.labels = None;
 
         match session.run(io, create).await {
             Ok(created) => Ok(PimMailboxCreated {
@@ -563,6 +575,7 @@ impl<V: NetIo> PimMailboxRename<V> for GmailPimConfig {
             Some((label.id.clone(), format!("{renamed}/{rest}")))
         });
         let renames = Vec::from_iter(iter::once((id.clone(), renamed.clone())).chain(sublabels));
+        session.labels = None;
 
         for (id, name) in renames {
             let label = GmailLabel {
@@ -594,6 +607,7 @@ impl<V: NetIo> PimMailboxDelete<V> for GmailPimConfig {
         let id = resolve(io, session, params.mailbox).await?;
         let delete =
             async |http, auth: &_, user: &_| gmail_label_delete(http, auth, user, &id).await;
+        session.labels = None;
         session.run(io, delete).await.map_err(failed)?;
         Ok(PimMailboxDeleted { id })
     }
@@ -872,7 +886,7 @@ impl<V: NetIo> PimMessageAdd<V> for GmailPimConfig {
 }
 
 impl<V: NetIo + TimeIo> PimFlagWrite<V> for GmailPimConfig {
-    /// Adds and removes the [`labels`] of `flags` on the messages of `ids`
+    /// Adds and removes the `labels` of `flags` on the messages of `ids`
     /// carrying the label, resolved as listed, as a batched `messages.get`
     /// tells, Gmail ids naming messages account-wide; then a batched
     /// `messages.modify`, none when no label changes. A message Gmail
@@ -957,9 +971,9 @@ impl<V: NetIo + TimeIo> PimMessageMove<V> for GmailPimConfig {
 impl<V: NetIo + TimeIo> PimMessageTrash<V> for GmailPimConfig {
     /// The `TRASH` label, when listed.
     async fn mailbox_trash(&self, io: Io<V>, session: &mut GmailSession) -> Result<Option<String>> {
-        let labels = label_list(io, session).await?.into_iter();
-        let mut trash = labels.filter(|label| role(&label.id) == Some(PimMailboxRole::Trash));
-        Ok(trash.next().map(|label| label.id))
+        let mut labels = labels_kept(io, session).await?.iter();
+        let trash = labels.find(|label| role(&label.id) == Some(PimMailboxRole::Trash));
+        Ok(trash.map(|label| label.id.clone()))
     }
 
     /// The label resolved as listed.
@@ -1439,6 +1453,7 @@ mod tests {
     vocab! {
         Hand, HandYield, HandOutput {
             Net(group io_net::net_group),
+            Time(group io_time::time_group),
         }
     }
 
@@ -1638,6 +1653,67 @@ mod tests {
             ],
         });
         http("200 OK", &labels.to_string())
+    }
+
+    /// Resolves `mailbox` on `session`, Gmail answering `reads`: the label
+    /// id, else the code of the refusal.
+    fn resolved(
+        session: &mut GmailSession,
+        reads: &[Vec<u8>],
+        mailbox: &str,
+    ) -> core::result::Result<String, &'static str> {
+        let (config, _) = backend();
+        let (id, _) = hand(reads, config.mailbox_resolve(IO, session, mailbox));
+        id.map_err(|err| err.code.name())
+    }
+
+    /// The labels are listed once for every name a session resolves, a
+    /// name the list lacks refused without listing again.
+    #[test]
+    fn a_session_lists_its_labels_once() {
+        let (config, mut session) = backend();
+        let work = Ok(String::from("Label_1"));
+        assert_eq!(work, resolved(&mut session, &[label_list()], "Work"));
+        assert_eq!(work, resolved(&mut session, &[], "Label_1"));
+        assert_eq!(Err("mailbox-not-found"), resolved(&mut session, &[], "New"));
+        let (trash, _) = hand(&[], config.mailbox_trash(IO, &mut session));
+        assert!(trash.unwrap().is_none());
+    }
+
+    /// A label created, renamed or deleted on the session has its labels
+    /// listed again at the next name.
+    #[test]
+    fn a_label_write_forgets_the_labels_listed() {
+        let (config, mut session) = backend();
+        let label = || {
+            http(
+                "200 OK",
+                &json!({ "id": "Label_1", "name": "Work" }).to_string(),
+            )
+        };
+        let work = Ok(String::from("Label_1"));
+        assert_eq!(work, resolved(&mut session, &[label_list()], "Work"));
+
+        let create = PimMailboxCreateParams {
+            name: "New",
+            parent: None,
+        };
+        let run = config.mailbox_create(IO, &mut session, &create);
+        assert!(hand(&[label()], run).0.is_ok());
+        assert_eq!(work, resolved(&mut session, &[label_list()], "Work"));
+
+        let rename = PimMailboxRenameParams {
+            mailbox: "Work",
+            name: "Job",
+        };
+        let run = config.mailbox_rename(IO, &mut session, &rename);
+        assert!(hand(&[label(), label_list(), label()], run).0.is_ok());
+        assert_eq!(work, resolved(&mut session, &[label_list()], "Work"));
+
+        let delete = PimMailboxDeleteParams { mailbox: "Work" };
+        let run = config.mailbox_delete(IO, &mut session, &delete);
+        assert!(hand(&[http("204 No Content", "")], run).0.is_ok());
+        assert_eq!(work, resolved(&mut session, &[label_list()], "Work"));
     }
 
     /// A message submitted gives its id, and its copy filed under a label
