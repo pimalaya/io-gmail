@@ -119,14 +119,13 @@ const BATCH_MAX_WAIT: Duration = Duration::from_secs(10);
 const LIST_MAX_RESULTS: u32 = 500;
 
 /// Where the text clauses differ.
-const TEXT: &str =
-    "whole words and phrases; a prefix (a trailing `*`) refused, Gmail having no prefix search";
+const TEXT: &str = "whole words and phrases, no prefix search";
 
 /// Where the date clauses differ.
-const DATE: &str = "compared with the received date, in UTC days, rather than `Date:`";
+const DATE: &str = "received date in UTC days, not `Date:`";
 
 /// What a page-local sort leaves out.
-const PAGE_SORT: &str = "orders the fetched page only, the server answering in its own order";
+const PAGE_SORT: &str = "sorts the fetched page only";
 
 /// The Gmail account: the owner of the mailbox and the protocols an
 /// `https` connection offers through ALPN, the OAuth 2.0 token given in
@@ -384,9 +383,7 @@ impl PimCapabilities for GmailPimConfig {
         (C::Search(O::Title), Partial(TEXT)),
         (
             C::Search(O::Body),
-            Partial(
-                "a word anywhere in the message, headers included; a prefix (a trailing `*`) refused, Gmail having no prefix search",
-            ),
+            Partial("any word, headers included, no prefix search"),
         ),
         (C::Search(O::From), Partial(TEXT)),
         (C::Search(O::To), Partial(TEXT)),
@@ -403,7 +400,7 @@ impl PimCapabilities for GmailPimConfig {
         ),
         (
             C::Search(O::HasAttachment),
-            Partial("Gmail's `has:attachment`, which counts inline images too"),
+            Partial("counts inline images too"),
         ),
         (C::Search(O::Date), Partial(DATE)),
         (C::Search(O::DateInstant), Partial(DATE)),
@@ -414,15 +411,13 @@ impl PimCapabilities for GmailPimConfig {
         (C::Search(O::SortSender), Partial(PAGE_SORT)),
         (
             C::Search(O::SortRelevance),
-            Not("no ranking without an index; a pimdir store's index ranks"),
+            Not("no ranking without a local index"),
         ),
         (C::MailboxCreate, Full),
         (C::MailboxRename, Full),
         (
             C::MailboxDelete,
-            Partial(
-                "the label goes, its messages staying under their other labels or in All Mail and its sublabels under their full names",
-            ),
+            Partial("only the label goes; messages and sublabels stay"),
         ),
         (C::FlagsImportant, Full),
         (
@@ -430,28 +425,21 @@ impl PimCapabilities for GmailPimConfig {
             Partial("the `SPAM` label, which moves the message to Spam"),
         ),
         (C::Vacation, Full),
-        (
-            C::EnvelopeSearch,
-            Partial("text matches by words, as the Gmail search box does"),
-        ),
+        (C::EnvelopeSearch, Partial("text matches by words")),
         (
             C::MessageAdd,
-            Partial("inserted as `messages.insert` does: no filters, no spam scan"),
+            Partial("inserted with no filters and no spam scan"),
         ),
         (
             C::MessageCopy,
-            Partial(
-                "the message is added to the target mailbox rather than duplicated, so both share flags, and deleting one deletes both",
-            ),
+            Partial("shared, not duplicated: deleting one deletes both"),
         ),
         (C::MessageRemove, Full),
         (C::MessageTrash, Full),
         (C::FlagsAnswered, Not("Gmail has no label for it")),
         (
             C::FlagsDraft,
-            Not(
-                "Gmail applies `DRAFT` itself and refuses it from a client; `gmail drafts` makes a draft",
-            ),
+            Not("the server sets `DRAFT`, never a client"),
         ),
         (C::Submit, Full),
         (C::SubmitCopy, Full),
