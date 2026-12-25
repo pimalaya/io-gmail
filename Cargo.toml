@@ -96,6 +96,7 @@ io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
 io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
 io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
 io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "coroutine-v2" }
 io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
 io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
 io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
