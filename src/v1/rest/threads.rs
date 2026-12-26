@@ -1,3 +1,5 @@
+//! # Gmail threads
+//!
 //! Gmail threads (`users.threads`): list, get, modify, trash, untrash,
 //! delete.
 //!

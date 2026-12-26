@@ -1,51 +1,40 @@
+//! # Delegate create
+//!
 //! Create a Gmail delegate (`users.settings.delegates.create`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.settings.delegates/create>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::{
-        rest::settings::delegates::GmailDelegate,
-        send::{GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
-    },
+use crate::v1::{
+    rest::settings::delegates::GmailDelegate,
+    send::{GmailSendError, gmail_api_url, gmail_request_json, gmail_send},
 };
 
 /// I/O-free coroutine creating a delegate on a Gmail account
 /// (`users.settings.delegates.create`).
-pub struct GmailDelegateCreate {
-    send: GmailSend<GmailDelegate>,
-}
+///
+/// Sends the `users.settings.delegates.create` request for the given
+/// delegate.
+pub async fn gmail_delegate_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    delegate: &GmailDelegate,
+) -> Result<GmailDelegate, GmailSendError> {
+    debug!("prepare gmail delegate creation");
+    trace!("delegate_email: {:?}", delegate.delegate_email);
 
-impl GmailDelegateCreate {
-    /// Builds the `users.settings.delegates.create` request for the given
-    /// delegate.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        delegate: &GmailDelegate,
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail delegate creation");
-        trace!("delegate: {delegate:?}");
+    let url = gmail_api_url(&["users", user_id, "settings", "delegates"])?;
+    let request = gmail_request_json(http_auth, "POST", url, delegate)?;
 
-        let url = gmail_api_url(&["users", user_id, "settings", "delegates"])?;
-        let send = GmailSend::post_json(auth, url, delegate)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("delegate created");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailDelegateCreate {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailDelegate>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("delegate created");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

@@ -1,17 +1,19 @@
+//! # Message batch delete
+//!
 //! Batch-delete Gmail messages (`users.messages.batchDelete`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages/batchDelete>
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gmail_try,
-    v1::send::{GmailNoResponse, GmailSend, GmailSendError, GmailSendOutput, gmail_api_url},
+use crate::v1::send::{
+    GmailNoResponse, GmailSendError, gmail_api_url, gmail_request_json, gmail_send,
 };
 
 #[derive(Debug, Serialize)]
@@ -20,37 +22,26 @@ struct GmailMessageBatchDeleteRequest<'a> {
 }
 
 /// Gmail REST batch message deletion, yielding no response body.
-pub struct GmailMessagesBatchDelete {
-    send: GmailSend<GmailNoResponse>,
-}
+///
+/// Sends the `users.messages.batchDelete` request for the given
+/// message ids.
+pub async fn gmail_message_batch_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    ids: &[String],
+) -> Result<GmailNoResponse, GmailSendError> {
+    debug!("prepare gmail messages batch deletion");
+    trace!("ids: {} messages", ids.len());
 
-impl GmailMessagesBatchDelete {
-    /// Builds the `users.messages.batchDelete` request for the given
-    /// message ids.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        ids: &[String],
-    ) -> Result<Self, GmailSendError> {
-        debug!("prepare gmail messages batch deletion");
-        trace!("ids: {ids:?}");
+    let url = gmail_api_url(&["users", user_id, "messages", "batchDelete"])?;
+    let body = GmailMessageBatchDeleteRequest { ids };
+    let request = gmail_request_json(http_auth, "POST", url, &body)?;
 
-        let url = gmail_api_url(&["users", user_id, "messages", "batchDelete"])?;
-        let body = GmailMessageBatchDeleteRequest { ids };
-        let send = GmailSend::post_json(auth, url, &body)?;
+    let out = gmail_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("messages batch deleted");
+    trace!("out: {out:?}");
 
-impl GmailCoroutine for GmailMessagesBatchDelete {
-    type Yield = GmailYield;
-    type Return = Result<GmailSendOutput<GmailNoResponse>, GmailSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let out = gmail_try!(&mut self.send, arg);
-        debug!("messages batch deleted");
-        trace!("out: {out:?}");
-        GmailCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

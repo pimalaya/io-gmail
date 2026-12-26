@@ -1,3 +1,5 @@
+//! # Gmail drafts
+//!
 //! Gmail drafts (`users.drafts`): list, get, create, update, send, delete.
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.drafts>

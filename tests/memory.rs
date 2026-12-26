@@ -1,24 +1,35 @@
-//! Offline memory test: a counting allocator measures the peak of live
-//! bytes while a coroutine reads a large response. It is alone in its
-//! binary so that no other test allocates meanwhile.
+//! # Memory
+//!
+//! A counting allocator measures the peak of live bytes while a coroutine,
+//! driven by hand, reads a large response. It is alone in its binary so
+//! that no other test allocates meanwhile.
 
-mod common;
+mod scripted;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use io_gmail::{
-    coroutine::*,
-    v1::rest::messages::{GmailMessageFormat, get::GmailMessageGet},
-};
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_gmail::v1::rest::messages::{GmailMessageFormat, get::gmail_message_get};
+use io_http::coroutine::HttpOutput;
+use secrecy::SecretString;
 
-use common::json_response;
+use crate::scripted::{IO, json, script};
+
+/// Size of the raw message read.
+const RAW_LEN: usize = 4 * 1024 * 1024;
+
+/// The bound on the peak over a response already held whole: the message
+/// parsed from its body, plus the small allocations around it, so that a
+/// second copy of the body fails it.
+const MAX_PEAK_HANDED: usize = RAW_LEN + 64 * 1024;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
 
 /// The system allocator, counting the live bytes and their peak.
 struct Counting;
@@ -38,60 +49,28 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-/// Size of a read of the std client, and of a TLS record.
-const READ_LEN: usize = 16 * 1024;
-
+/// Handed whole by a host answering `HttpSend` itself, a raw message of
+/// 4 MiB adds no more than the message parsed from the response already
+/// held. Read through io-http's layer, the bound is io-http's (its
+/// tests/alloc.rs `layer_body_held_once`).
 #[test]
 fn reads_a_raw_message_within_twice_its_size() {
-    const RAW_LEN: usize = 4 * 1024 * 1024;
-
     let body = format!(r#"{{"id":"m1","raw":"{}"}}"#, "A".repeat(RAW_LEN));
-    let response = json_response("HTTP/1.1 200 OK", &body);
+    let auth = SecretString::from("Bearer fake-token");
+
+    let response = json(200, &body);
     drop(body);
 
-    let auth = HttpAuthBearer::new("fake-token");
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
 
-    // NOTE: read by read as a stream gives it, then in one piece.
-    for read_len in [READ_LEN, response.len()] {
-        let mut coroutine =
-            GmailMessageGet::new(&auth, "me", "m1", GmailMessageFormat::Raw, &[]).unwrap();
+    let coroutine = gmail_message_get(IO, &auth, "me", "m1", GmailMessageFormat::Raw, &[]);
+    let run = script(coroutine, vec![HttpOutput::Send(Ok(response))]);
+    let peak = PEAK.load(Ordering::Relaxed) - before;
 
-        let before = LIVE.load(Ordering::Relaxed);
-        PEAK.store(before, Ordering::Relaxed);
-
-        let ret = read(&mut coroutine, &response, read_len);
-        let peak = PEAK.load(Ordering::Relaxed) - before;
-
-        assert_eq!(ret.unwrap().response.raw.unwrap().len(), RAW_LEN);
-
-        // NOTE: twice is the body beside the message parsed from it.
-        assert!(
-            peak < RAW_LEN * 2 + 64 * 1024,
-            "peak of {peak} bytes for a raw message of {RAW_LEN} read by {read_len}"
-        );
-    }
-}
-
-/// Runs the coroutine to completion, feeding it the response by reads
-/// of `read_len` bytes at most.
-fn read<C: GmailCoroutine<Yield = GmailYield>>(
-    coroutine: &mut C,
-    response: &[u8],
-    read_len: usize,
-) -> C::Return {
-    let mut reads = response.chunks(read_len);
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            GmailCoroutineState::Complete(ret) => return ret,
-            GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-            GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                arg = Some(reads.next().unwrap_or(&[]));
-            }
-        }
-    }
+    assert_eq!(run.output.unwrap().raw.unwrap().len(), RAW_LEN);
+    assert!(
+        peak < MAX_PEAK_HANDED,
+        "peak of {peak} bytes over the response for a raw message of {RAW_LEN} handed whole"
+    );
 }

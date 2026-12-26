@@ -1,13 +1,16 @@
+//! # Gmail messages
+//!
 //! Gmail messages (`users.messages`), including attachments
 //! (`users.messages.attachments`).
 //!
 //! <https://developers.google.com/gmail/api/reference/rest/v1/users.messages>
 
+use core::fmt;
+
 use alloc::{string::String, vec::Vec};
 
 use base64_codec::codec::{Base64Alphabet, Base64Codec};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 #[cfg(feature = "client")]
 pub mod attachments;
@@ -33,6 +36,18 @@ pub mod send;
 pub mod trash;
 #[cfg(feature = "client")]
 pub mod untrash;
+
+/// The error returned by [`decode_raw`] when the input is not base64url.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GmailRawDecodeError;
+
+impl fmt::Display for GmailRawDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Gmail raw string is not base64url")
+    }
+}
+
+impl core::error::Error for GmailRawDecodeError {}
 
 /// A Gmail message resource.
 ///
@@ -71,11 +86,6 @@ pub struct GmailMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
 }
-
-/// The error returned by [`decode_raw`] when the input is not base64url.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Error)]
-#[error("Gmail raw string is not base64url")]
-pub struct GmailRawDecodeError;
 
 /// Decodes a base64url-encoded (URL-safe, no padding) raw string back
 /// into RFC 5322 message bytes.
@@ -234,4 +244,28 @@ pub enum GmailInternalDateSource {
     ReceivedTime,
     /// The internal date comes from the Date header of the message.
     DateHeader,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::v1::rest::messages::{decode_raw, encode_raw};
+
+    #[test]
+    fn round_trips_raw_messages() {
+        let raw = b"Subject: test\r\n\r\nhello";
+        assert_eq!(decode_raw(&encode_raw(raw)).unwrap(), raw);
+    }
+
+    #[test]
+    fn decodes_padded_and_wrapped_raw_messages() {
+        assert_eq!(decode_raw("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_raw("SGVs\nbG8=\r\n").unwrap(), b"Hello");
+    }
+
+    /// `+` and `/` belong to the standard alphabet, not base64url.
+    #[test]
+    fn refuses_raw_messages_outside_base64url() {
+        assert!(decode_raw("Pz8+Pz8/").is_err());
+        assert!(decode_raw("SGVs!bG8").is_err());
+    }
 }

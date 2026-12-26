@@ -1,76 +1,121 @@
-//! Infinite polling watch coroutine built on the history API.
+//! # Gmail history poll
 //!
-//! Starts from the history cursor of `users.getProfile`
-//! ([`GmailHistoryPoll::new`]) or from a stored one
-//! ([`GmailHistoryPoll::resume_from`]), then polls `users.history.list`
-//! on a timer (yielding `WantsSleep`) and emits one raw
-//! `GmailHistoryDiff` per tick. An expired cursor is reported to the
-//! caller, who resyncs in full.
+//! One round of a polling watch built on the history API.
+//!
+//! [`gmail_history_poll`] runs one round: without a cursor it takes the
+//! current one from `users.getProfile`; with one it lists
+//! `users.history.list` from it and gives one raw [`GmailHistoryDiff`],
+//! or, when the server reports the cursor as expired, the current one for
+//! the caller to resync in full. Each round gives the cursor to run the
+//! next one from.
+//!
+//! Neither the coroutine nor the commands wait: the caller runs the next
+//! round, with [`gmail_history_poll`] or the `gmail_history_poll` command
+//! of [`GmailRun`] and [`GmailRunAsync`], from the cursor the last one
+//! gave, [`GMAIL_HISTORY_POLL_INTERVAL`] later or when it sees fit.
 //!
 //! Gmail sync guide: <https://developers.google.com/gmail/api/guides/sync>
+//!
+//! [`GmailRun`]: crate::v1::client::GmailRun
+//! [`GmailRunAsync`]: crate::v1::client::GmailRunAsync
 
-use core::{convert::Infallible, mem, time::Duration};
+use core::{fmt, time::Duration};
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::{HttpSend, HttpSendError};
 use log::{debug, trace};
-use thiserror::Error;
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    v1::{
-        rest::{
-            history::{
-                GmailHistoryLabel,
-                list::{GmailHistoryList, GmailHistoryListParams},
-            },
-            messages::{GmailMessage, GmailMessageFormat, GmailMessageId, get::GmailMessageGet},
-            users::get_profile::GmailProfileGet,
+use crate::v1::{
+    rest::{
+        history::{
+            GmailHistoryLabel,
+            list::{GmailHistoryListParams, gmail_history_list},
         },
-        send::GmailSendError,
+        messages::{GmailMessage, GmailMessageFormat, GmailMessageId, get::gmail_message_get},
+        users::get_profile::gmail_profile_get,
     },
+    send::GmailSendError,
 };
 
-/// Maximum number of `users.history.list` pages read in one tick.
+/// Maximum number of `users.history.list` pages read in one round.
 pub const GMAIL_HISTORY_POLL_MAX_PAGES: usize = 1000;
 
-const POLL_SECONDS: u64 = 30;
+/// How long the caller of a watch waits between two rounds: 30 seconds.
+pub const GMAIL_HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Errors that can occur during the watch.
-#[derive(Debug, Error)]
+/// Errors that can occur during a round.
+#[derive(Debug)]
 pub enum GmailHistoryPollError {
     /// One of the underlying Gmail exchanges failed.
-    #[error(transparent)]
-    Send(#[from] GmailSendError),
+    Send(GmailSendError),
     /// Neither the profile nor the caller gave a history id to start
     /// from.
-    #[error("Gmail history poll has no history id to start from")]
     MissingHistoryId,
-    /// The listing of one tick went past
+    /// The listing of one round went past
     /// [`GMAIL_HISTORY_POLL_MAX_PAGES`].
-    #[error("Gmail history listing exceeds {} pages", GMAIL_HISTORY_POLL_MAX_PAGES)]
     TooManyPages,
     /// The listing answered with the page token it was asked for.
-    #[error("Gmail history listing repeats its page token")]
     RepeatedPageToken,
-    /// The watch was resumed after it completed.
-    #[error("Gmail history poll resumed after completion")]
-    Completed,
 }
 
-/// One tick's worth of mailbox changes, Gmail-native.
+impl GmailHistoryPollError {
+    /// The HTTP exchange failure of the exchange that failed the round,
+    /// as [`GmailSendError::http_send_error`] finds it, `None` for every
+    /// other variant.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        match self {
+            Self::Send(err) => err.http_send_error(),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GmailHistoryPollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::MissingHistoryId => {
+                write!(f, "Gmail history poll has no history id to start from")
+            }
+            Self::TooManyPages => {
+                let max = GMAIL_HISTORY_POLL_MAX_PAGES;
+                write!(f, "Gmail history listing exceeds {max} pages")
+            }
+            Self::RepeatedPageToken => write!(f, "Gmail history listing repeats its page token"),
+        }
+    }
+}
+
+impl core::error::Error for GmailHistoryPollError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => err.source(),
+            Self::MissingHistoryId | Self::TooManyPages | Self::RepeatedPageToken => None,
+        }
+    }
+}
+
+impl From<GmailSendError> for GmailHistoryPollError {
+    fn from(err: GmailSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+/// One round's worth of mailbox changes, Gmail-native.
 ///
 /// Consumers translate it into their own change representation; io-gmail
 /// does not interpret it further.
 #[derive(Clone, Debug, Default)]
 pub struct GmailHistoryDiff {
-    /// The history cursor after this diff, to persist for
-    /// [`GmailHistoryPoll::resume_from`].
+    /// The history cursor after this diff, to run the next round from
+    /// and to persist.
     pub history_id: String,
-    /// Messages added to the mailbox since the last tick.
+    /// Messages added to the mailbox since the last round.
     pub added: Vec<GmailMessage>,
-    /// Messages removed from the mailbox since the last tick.
+    /// Messages removed from the mailbox since the last round.
     pub removed: Vec<GmailMessageId>,
     /// Label additions on individual messages.
     pub labels_added: Vec<GmailHistoryLabel>,
@@ -78,382 +123,199 @@ pub struct GmailHistoryDiff {
     pub labels_removed: Vec<GmailHistoryLabel>,
 }
 
-/// I/O request or event yielded by the watch.
-#[derive(Debug)]
-pub enum GmailHistoryPollYield {
-    /// The watch wants bytes read from the stream.
-    WantsRead,
-    /// The watch wants the given bytes written to the stream.
-    WantsWrite(Vec<u8>),
-    /// Asks the caller to sleep until the next poll.
-    WantsSleep(Duration),
-    /// One tick's worth of changes; the watch then goes back to sleep.
+/// What one round gave: each variant carries the cursor of the next
+/// round ([`Self::history_id`]).
+#[derive(Clone, Debug)]
+pub enum GmailHistoryPollEvent {
+    /// No cursor was given: the current one, nothing to report.
+    Started(String),
+    /// The changes since the cursor given.
     Diff(GmailHistoryDiff),
-    /// The history cursor expired and the watch started over from the
-    /// given one: the changes before it are lost, the caller resyncs in
-    /// full. The watch then goes back to sleep.
+    /// The cursor given expired and the watch starts over from this one:
+    /// the changes before it are lost, the caller resyncs in full.
     Expired(String),
 }
 
-/// I/O-free coroutine watching a mailbox by polling `users.history.list`.
-///
-/// Never completes successfully (its return type is `Infallible`): it
-/// yields one [`GmailHistoryDiff`] per tick, and
-/// [`GmailHistoryPollYield::Expired`] once it started over from the
-/// current cursor because the server reported its own as expired.
-///
-/// It completes on the first error, the cursor of the last diff being
-/// the one to resume from.
-pub struct GmailHistoryPoll {
-    /// The bearer credential of the requests built from now on, to
-    /// replace between ticks before the token expires.
-    pub auth: HttpAuthBearer,
-    state: State,
-    user_id: String,
-    mailbox: String,
-    history_id: String,
+impl GmailHistoryPollEvent {
+    /// The cursor to run the next round from.
+    pub fn history_id(&self) -> &str {
+        match self {
+            Self::Started(history_id) | Self::Expired(history_id) => history_id,
+            Self::Diff(diff) => &diff.history_id,
+        }
+    }
 }
 
-impl GmailHistoryPoll {
-    /// Builds the watch over the given mailbox label, baselining the
-    /// history cursor first.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        mailbox: &str,
-    ) -> Result<Self, GmailHistoryPollError> {
-        debug!("prepare gmail poll history");
-        trace!("user_id: {user_id:?}");
-        trace!("mailbox: {mailbox:?}");
+/// Runs one round of a watch over the mailbox label `mailbox`.
+///
+/// Without `history_id`, it takes the current cursor from
+/// `users.getProfile` and gives [`GmailHistoryPollEvent::Started`]. With
+/// one, it lists `users.history.list` from it, reads every message added
+/// (metadata only) and gives [`GmailHistoryPollEvent::Diff`]; when the
+/// listing answers 404, it takes the current cursor from
+/// `users.getProfile` and gives [`GmailHistoryPollEvent::Expired`].
+///
+/// A message gone when fetched (404) is left out of the diff; any other
+/// error fails the round, without a diff, so that the cursor given still
+/// covers what was not reported.
+///
+/// Every request carries `http_auth`: a caller replaces an expiring token
+/// between two rounds.
+pub async fn gmail_history_poll<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+    mailbox: &str,
+    history_id: Option<&str>,
+) -> Result<GmailHistoryPollEvent, GmailHistoryPollError> {
+    debug!("run a gmail history poll round");
+    trace!("user_id: {user_id:?}");
+    trace!("mailbox: {mailbox:?}");
+    trace!("history_id: {history_id:?}");
 
-        let profile = GmailProfileGet::new(auth, user_id)?;
-        let expired = false;
-        let state = State::Baseline { profile, expired };
+    let Some(history_id) = history_id else {
+        let history_id = gmail_history_poll_baseline(io, http_auth, user_id).await?;
+        return Ok(GmailHistoryPollEvent::Started(history_id));
+    };
 
-        Ok(Self {
-            auth: auth.clone(),
-            state,
-            user_id: user_id.into(),
-            mailbox: mailbox.into(),
-            history_id: String::new(),
-        })
+    if history_id.is_empty() {
+        return Err(GmailHistoryPollError::MissingHistoryId);
     }
 
-    /// Builds the watch over the given mailbox label from a stored
-    /// history cursor; its first tick runs at once, without sleeping.
-    pub fn resume_from(
-        auth: &HttpAuthBearer,
-        user_id: &str,
-        mailbox: &str,
-        history_id: &str,
-    ) -> Result<Self, GmailHistoryPollError> {
-        debug!("prepare gmail poll history from a stored cursor");
-        trace!("user_id: {user_id:?}");
-        trace!("mailbox: {mailbox:?}");
-        trace!("history_id: {history_id:?}");
+    let mut cycle = Cycle::default();
+    let mut page_token: Option<String> = None;
+    let mut pages = 0;
 
-        if history_id.is_empty() {
-            return Err(GmailHistoryPollError::MissingHistoryId);
-        }
-
-        Ok(Self {
-            auth: auth.clone(),
-            state: State::Polling,
-            user_id: user_id.into(),
-            mailbox: mailbox.into(),
-            history_id: history_id.into(),
-        })
-    }
-
-    fn list_history(&self, page_token: Option<&str>) -> Result<GmailHistoryList, GmailSendError> {
+    let new_history_id = loop {
         let params = GmailHistoryListParams {
-            start_history_id: &self.history_id,
-            label_id: Some(&self.mailbox),
+            start_history_id: history_id,
+            label_id: Some(mailbox),
             history_types: &[],
             max_results: None,
-            page_token,
+            page_token: page_token.as_deref(),
         };
-        GmailHistoryList::new(&self.auth, &self.user_id, &params)
-    }
 
-    fn get_message(&self, id: &str) -> Result<GmailMessageGet, GmailSendError> {
-        GmailMessageGet::new(
-            &self.auth,
-            &self.user_id,
-            id,
-            GmailMessageFormat::Metadata,
-            &[],
-        )
-    }
+        let response = match gmail_history_list(io, http_auth, user_id, &params).await {
+            Ok(response) => response,
+            Err(err) if err.is_history_expired() => {
+                debug!("history cursor expired, re-baselining");
+                let history_id = gmail_history_poll_baseline(io, http_auth, user_id).await?;
+                return Ok(GmailHistoryPollEvent::Expired(history_id));
+            }
+            Err(err) => return Err(err.into()),
+        };
 
-    fn finalize(&mut self, cycle: Cycle) -> GmailHistoryDiff {
-        if let Some(history_id) = cycle.new_history_id {
-            self.history_id = history_id;
+        for record in &response.history {
+            for message in &record.messages_added {
+                cycle.added_ids.push(message.message.id.clone());
+            }
+            for message in &record.messages_deleted {
+                cycle.removed.push(GmailMessageId {
+                    id: message.message.id.clone(),
+                    thread_id: message.message.thread_id.clone(),
+                });
+            }
+            cycle.labels_added.extend_from_slice(&record.labels_added);
+            cycle
+                .labels_removed
+                .extend_from_slice(&record.labels_removed);
         }
 
-        self.state = State::Sleeping;
+        let Some(token) = response.next_page_token else {
+            break response.history_id.filter(|id| !id.is_empty());
+        };
 
-        GmailHistoryDiff {
-            history_id: self.history_id.clone(),
-            added: cycle.added,
-            removed: cycle.removed,
-            labels_added: cycle.labels_added,
-            labels_removed: cycle.labels_removed,
+        pages += 1;
+
+        if page_token.as_deref() == Some(token.as_str()) {
+            return Err(GmailHistoryPollError::RepeatedPageToken);
+        }
+
+        if pages == GMAIL_HISTORY_POLL_MAX_PAGES {
+            return Err(GmailHistoryPollError::TooManyPages);
+        }
+
+        page_token = Some(token);
+    };
+
+    let mut added = Vec::with_capacity(cycle.added_ids.len());
+
+    for id in &cycle.added_ids {
+        let format = GmailMessageFormat::Metadata;
+
+        match gmail_message_get(io, http_auth, user_id, id, format, &[]).await {
+            Ok(message) => added.push(message),
+            Err(err) if err.is_not_found() => {
+                trace!("skip message gone since its listing: {err}");
+            }
+            Err(err) => return Err(err.into()),
         }
     }
+
+    let diff = GmailHistoryDiff {
+        history_id: new_history_id.unwrap_or_else(|| history_id.into()),
+        added,
+        removed: cycle.removed,
+        labels_added: cycle.labels_added,
+        labels_removed: cycle.labels_removed,
+    };
+
+    debug!("history poll round done");
+    trace!("out: {diff:?}");
+
+    Ok(GmailHistoryPollEvent::Diff(diff))
 }
 
-impl GmailCoroutine for GmailHistoryPoll {
-    type Yield = GmailHistoryPollYield;
-    type Return = Result<Infallible, GmailHistoryPollError>;
+/// The current history cursor of the mailbox, from `users.getProfile`.
+async fn gmail_history_poll_baseline<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    user_id: &str,
+) -> Result<String, GmailHistoryPollError> {
+    let profile = gmail_profile_get(io, http_auth, user_id).await?;
+    let history_id = profile.history_id.filter(|id| !id.is_empty());
+    let history_id = history_id.ok_or(GmailHistoryPollError::MissingHistoryId)?;
 
-    fn resume(&mut self, bytes: Option<&[u8]>) -> GmailCoroutineState<Self::Yield, Self::Return> {
-        let mut bytes = bytes;
-        loop {
-            match mem::replace(&mut self.state, State::Done) {
-                State::Baseline {
-                    mut profile,
-                    expired,
-                } => match profile.resume(bytes.take()) {
-                    GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                        self.state = State::Baseline { profile, expired };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsRead);
-                    }
-                    GmailCoroutineState::Yielded(GmailYield::WantsWrite(out)) => {
-                        self.state = State::Baseline { profile, expired };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsWrite(
-                            out,
-                        ));
-                    }
-                    GmailCoroutineState::Complete(Err(err)) => {
-                        return GmailCoroutineState::Complete(Err(err.into()));
-                    }
-                    GmailCoroutineState::Complete(Ok(out)) => {
-                        let history_id = out.response.history_id.filter(|id| !id.is_empty());
+    debug!("history cursor baselined");
+    trace!("history_id: {history_id:?}");
 
-                        let Some(history_id) = history_id else {
-                            let err = GmailHistoryPollError::MissingHistoryId;
-                            return GmailCoroutineState::Complete(Err(err));
-                        };
-
-                        debug!("history cursor baselined");
-                        trace!("history_id: {history_id:?}");
-
-                        self.history_id = history_id;
-                        self.state = State::Sleeping;
-
-                        if expired {
-                            let history_id = self.history_id.clone();
-                            return GmailCoroutineState::Yielded(GmailHistoryPollYield::Expired(
-                                history_id,
-                            ));
-                        }
-                    }
-                },
-                State::Sleeping => {
-                    self.state = State::Polling;
-                    return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsSleep(
-                        Duration::from_secs(POLL_SECONDS),
-                    ));
-                }
-                State::Polling => {
-                    let list = match self.list_history(None) {
-                        Ok(list) => list,
-                        Err(err) => return GmailCoroutineState::Complete(Err(err.into())),
-                    };
-                    self.state = State::Listing {
-                        list,
-                        cycle: Cycle::default(),
-                    };
-                }
-                State::Listing {
-                    mut list,
-                    mut cycle,
-                } => match list.resume(bytes.take()) {
-                    GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                        self.state = State::Listing { list, cycle };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsRead);
-                    }
-                    GmailCoroutineState::Yielded(GmailYield::WantsWrite(out)) => {
-                        self.state = State::Listing { list, cycle };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsWrite(
-                            out,
-                        ));
-                    }
-                    GmailCoroutineState::Complete(Err(err)) => {
-                        if err.is_history_expired() {
-                            debug!("history cursor expired, re-baselining");
-                            let profile = match GmailProfileGet::new(&self.auth, &self.user_id) {
-                                Ok(profile) => profile,
-                                Err(err) => {
-                                    return GmailCoroutineState::Complete(Err(err.into()));
-                                }
-                            };
-                            let expired = true;
-                            self.state = State::Baseline { profile, expired };
-                            continue;
-                        }
-                        return GmailCoroutineState::Complete(Err(err.into()));
-                    }
-                    GmailCoroutineState::Complete(Ok(out)) => {
-                        let response = out.response;
-
-                        for record in &response.history {
-                            for message in &record.messages_added {
-                                cycle.added_ids.push(message.message.id.clone());
-                            }
-                            for message in &record.messages_deleted {
-                                cycle.removed.push(GmailMessageId {
-                                    id: message.message.id.clone(),
-                                    thread_id: message.message.thread_id.clone(),
-                                });
-                            }
-                            for label in &record.labels_added {
-                                cycle.labels_added.push(label.clone());
-                            }
-                            for label in &record.labels_removed {
-                                cycle.labels_removed.push(label.clone());
-                            }
-                        }
-
-                        if let Some(token) = response.next_page_token {
-                            cycle.pages += 1;
-
-                            if cycle.page_token.as_deref() == Some(token.as_str()) {
-                                let err = GmailHistoryPollError::RepeatedPageToken;
-                                return GmailCoroutineState::Complete(Err(err));
-                            }
-
-                            if cycle.pages == GMAIL_HISTORY_POLL_MAX_PAGES {
-                                let err = GmailHistoryPollError::TooManyPages;
-                                return GmailCoroutineState::Complete(Err(err));
-                            }
-
-                            let list = match self.list_history(Some(&token)) {
-                                Ok(list) => list,
-                                Err(err) => {
-                                    return GmailCoroutineState::Complete(Err(err.into()));
-                                }
-                            };
-                            cycle.page_token = Some(token);
-                            self.state = State::Listing { list, cycle };
-                            continue;
-                        }
-
-                        cycle.new_history_id = response.history_id.filter(|id| !id.is_empty());
-
-                        if cycle.added_ids.is_empty() {
-                            let diff = self.finalize(cycle);
-                            return GmailCoroutineState::Yielded(GmailHistoryPollYield::Diff(diff));
-                        }
-
-                        let ids = mem::take(&mut cycle.added_ids);
-                        let current = match self.get_message(&ids[0]) {
-                            Ok(get) => get,
-                            Err(err) => return GmailCoroutineState::Complete(Err(err.into())),
-                        };
-                        self.state = State::Fetching {
-                            ids,
-                            index: 0,
-                            current,
-                            cycle,
-                        };
-                    }
-                },
-                State::Fetching {
-                    ids,
-                    index,
-                    mut current,
-                    mut cycle,
-                } => match current.resume(bytes.take()) {
-                    GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                        self.state = State::Fetching {
-                            ids,
-                            index,
-                            current,
-                            cycle,
-                        };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsRead);
-                    }
-                    GmailCoroutineState::Yielded(GmailYield::WantsWrite(out)) => {
-                        self.state = State::Fetching {
-                            ids,
-                            index,
-                            current,
-                            cycle,
-                        };
-                        return GmailCoroutineState::Yielded(GmailHistoryPollYield::WantsWrite(
-                            out,
-                        ));
-                    }
-                    GmailCoroutineState::Complete(result) => {
-                        match result {
-                            Ok(out) => cycle.added.push(out.response),
-                            // NOTE: a message deleted since its listing is
-                            // skipped, any other error ends the watch.
-                            Err(err) if err.is_not_found() => {
-                                trace!("skip message gone since its listing: {err}");
-                            }
-                            Err(err) => return GmailCoroutineState::Complete(Err(err.into())),
-                        }
-
-                        let index = index + 1;
-                        if index < ids.len() {
-                            let current = match self.get_message(&ids[index]) {
-                                Ok(get) => get,
-                                Err(err) => {
-                                    return GmailCoroutineState::Complete(Err(err.into()));
-                                }
-                            };
-                            self.state = State::Fetching {
-                                ids,
-                                index,
-                                current,
-                                cycle,
-                            };
-                        } else {
-                            let diff = self.finalize(cycle);
-                            return GmailCoroutineState::Yielded(GmailHistoryPollYield::Diff(diff));
-                        }
-                    }
-                },
-                State::Done => {
-                    let err = GmailHistoryPollError::Completed;
-                    return GmailCoroutineState::Complete(Err(err));
-                }
-            }
-        }
-    }
+    Ok(history_id)
 }
 
 #[derive(Default)]
 struct Cycle {
-    pages: usize,
-    page_token: Option<String>,
     added_ids: Vec<String>,
-    added: Vec<GmailMessage>,
     removed: Vec<GmailMessageId>,
     labels_added: Vec<GmailHistoryLabel>,
     labels_removed: Vec<GmailHistoryLabel>,
-    new_history_id: Option<String>,
 }
 
-enum State {
-    Baseline {
-        profile: GmailProfileGet,
-        expired: bool,
-    },
-    Sleeping,
-    Polling,
-    Listing {
-        list: GmailHistoryList,
-        cycle: Cycle,
-    },
-    Fetching {
-        ids: Vec<String>,
-        index: usize,
-        current: GmailMessageGet,
-        cycle: Cycle,
-    },
-    Done,
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::string::ToString;
+
+    use io_http::coroutine::HttpSendError;
+    use io_net::NetError;
+
+    use crate::v1::{history_poll::GmailHistoryPollError, send::GmailSendError};
+
+    /// The message of a round's error says its own level only, never the
+    /// message of its source.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let lost = HttpSendError::Connect(NetError::Eof);
+        let err = GmailHistoryPollError::from(GmailSendError::Send(lost));
+        let top = err.to_string();
+        let mut cur = err.source();
+
+        while let Some(source) = cur {
+            assert!(
+                !top.contains(&source.to_string()),
+                "{top:?} repeats {source}"
+            );
+            cur = source.source();
+        }
+    }
 }

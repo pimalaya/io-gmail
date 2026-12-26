@@ -1,3 +1,5 @@
+//! # Gmail forwarding addresses
+//!
 //! Gmail forwarding addresses (`users.settings.forwardingAddresses`):
 //! list, get, create, delete.
 //!
@@ -29,4 +31,23 @@ pub struct GmailForwardingAddress {
     /// Verification status of the forwarding address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_status: Option<GmailVerificationStatus>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::from_str;
+
+    use crate::v1::rest::settings::{
+        GmailVerificationStatus, forwarding_addresses::GmailForwardingAddress,
+    };
+
+    #[test]
+    fn reads_a_verification_status_it_does_not_know() {
+        let address = r#"{"forwardingEmail":"a@example.com","verificationStatus":"revoked"}"#;
+        let address: GmailForwardingAddress = from_str(address).unwrap();
+        assert_eq!(
+            address.verification_status,
+            Some(GmailVerificationStatus::Unknown)
+        );
+    }
 }
