@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
+source = "git+https://github.com/io-free/io-free?branch=master#bf416be3286789a3f413bd1ce81f0e809c4531de"
 
 [[package]]
 name = "io-gmail"
@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=master#b6b702f1a53b66e440de0eeefafd3e18730e1393"
+source = "git+https://github.com/io-free/io-http?branch=master#48750b7e1dda86631087925f48434f88cfb69493"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -248,7 +248,7 @@ dependencies = [
 [[package]]
 name = "io-net"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-net?branch=master#0f97a92d90a4729e8025904fd48b141738e3d796"
+source = "git+https://github.com/io-free/io-net?branch=master#d31bee7616a618cee6e1fa475ad96e19051636ab"
 dependencies = [
  "io-free",
 ]
